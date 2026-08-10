@@ -3,12 +3,18 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import re
+import signal
+import socket
 import stat
 import struct
 import subprocess
+import sys
+import threading
+import time
 import zlib
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -137,6 +143,16 @@ def _install_tools(
 
     monkeypatch.setattr(acquire.shutil, "which", fake_which)
     monkeypatch.setattr(acquire.subprocess, "run", runner)
+    monkeypatch.setattr(acquire, "_RUNNER", runner, raising=False)
+    monkeypatch.setattr(
+        acquire,
+        "_DNS_RESOLVER",
+        lambda _host, _port, **_kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("8.8.8.8", 0))
+        ],
+        raising=False,
+    )
+    monkeypatch.setenv("VIDEO_EVIDENCE_ALLOWED_HOSTS", "example.com")
     return lookups
 
 
@@ -179,6 +195,436 @@ def _actual_calls(runner: FakeRunner, tool: str) -> list[tuple[list[str], dict[s
         if Path(argv[0]).name == tool
         and argv[1:] not in (["-version"], ["--version"])
     ]
+
+
+def _dns_records(*addresses: str) -> list[tuple[object, ...]]:
+    records: list[tuple[object, ...]] = []
+    for address in addresses:
+        family = socket.AF_INET6 if ":" in address else socket.AF_INET
+        records.append((family, socket.SOCK_STREAM, 6, "", (address, 0)))
+    return records
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://127.0.0.1/video",
+        "http://localhost/video",
+        "https://youtube.com.evil.example/video",
+        "https://evil-youtube.com/video",
+    ],
+)
+def test_url_host_allowlist_rejects_literals_localhost_and_deceptive_suffixes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    url: str,
+) -> None:
+    runner = FakeRunner()
+    lookups = _install_tools(monkeypatch, runner)
+    monkeypatch.delenv("VIDEO_EVIDENCE_ALLOWED_HOSTS", raising=False)
+    resolved = False
+
+    def forbidden_resolver(*_args: object, **_kwargs: object) -> list[object]:
+        nonlocal resolved
+        resolved = True
+        raise AssertionError("disallowed host must not reach DNS")
+
+    monkeypatch.setattr(acquire, "_DNS_RESOLVER", forbidden_resolver, raising=False)
+
+    with pytest.raises(ValueError, match="NETWORK_DESTINATION_DENIED") as caught:
+        acquire.pack_url(url, tmp_path / "pack", [0], allow_network=True)
+
+    assert url not in str(caught.value)
+    assert not resolved
+    assert lookups == []
+    assert runner.calls == []
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://youtube.com/watch?v=abc",
+        "https://www.youtube.com/watch?v=abc",
+        "https://youtu.be/abc",
+        "https://www.youtube-nocookie.com/embed/abc",
+        "https://vimeo.com/123",
+        "https://player.vimeo.com/video/123",
+    ],
+)
+def test_default_public_video_host_allowlist(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    url: str,
+) -> None:
+    runner = FakeRunner()
+    _install_tools(monkeypatch, runner)
+    monkeypatch.delenv("VIDEO_EVIDENCE_ALLOWED_HOSTS", raising=False)
+    captured: dict[str, object] = {}
+    monkeypatch.setattr(acquire, "import_frames", _capturing_importer(captured))
+
+    acquire.pack_url(url, tmp_path / "pack", [0], allow_network=True)
+
+    assert captured["output_dir"] == tmp_path / "pack"
+
+
+@pytest.mark.parametrize(
+    "addresses",
+    [
+        ("127.0.0.1",),
+        ("10.0.0.1",),
+        ("169.254.1.2",),
+        ("224.0.0.1",),
+        ("0.0.0.0",),
+        ("8.8.8.8", "10.0.0.1"),
+        ("2606:4700:4700::1111", "::1"),
+    ],
+)
+def test_url_dns_requires_every_answer_to_be_global(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    addresses: tuple[str, ...],
+) -> None:
+    runner = FakeRunner()
+    lookups = _install_tools(monkeypatch, runner)
+    monkeypatch.delenv("VIDEO_EVIDENCE_ALLOWED_HOSTS", raising=False)
+    monkeypatch.setattr(
+        acquire,
+        "_DNS_RESOLVER",
+        lambda _host, _port, **_kwargs: _dns_records(*addresses),
+        raising=False,
+    )
+
+    with pytest.raises(ValueError, match="NETWORK_DESTINATION_DENIED"):
+        acquire.pack_url(
+            "https://www.youtube.com/watch?v=abc",
+            tmp_path / "pack",
+            [0],
+            allow_network=True,
+        )
+
+    assert lookups == []
+    assert runner.calls == []
+
+
+def test_extension_allowlist_distinguishes_exact_and_suffix_hosts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner = FakeRunner()
+    _install_tools(monkeypatch, runner)
+    monkeypatch.setenv(
+        "VIDEO_EVIDENCE_ALLOWED_HOSTS",
+        "media.example.com,.videos.example.net",
+    )
+    monkeypatch.setattr(acquire, "import_frames", _capturing_importer({}))
+
+    for index, host in enumerate(
+        ("media.example.com", "videos.example.net", "cdn.videos.example.net")
+    ):
+        acquire.pack_url(
+            f"https://{host}/video",
+            tmp_path / f"pack-{index}",
+            [0],
+            allow_network=True,
+        )
+
+    before = len(runner.calls)
+    with pytest.raises(ValueError, match="NETWORK_DESTINATION_DENIED"):
+        acquire.pack_url(
+            "https://sub.media.example.com/video",
+            tmp_path / "denied",
+            [0],
+            allow_network=True,
+        )
+    assert len(runner.calls) == before
+
+
+@pytest.mark.parametrize(
+    "configured",
+    [
+        "Example.com",
+        " example.com",
+        "example.com ",
+        "*.example.com",
+        "https://example.com",
+        "example.com:443",
+        "127.0.0.1",
+        "localhost",
+        "example..com",
+        ",example.com",
+        "example.com,",
+    ],
+)
+def test_extension_allowlist_configuration_is_strict_and_never_echoed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    configured: str,
+) -> None:
+    runner = FakeRunner()
+    lookups = _install_tools(monkeypatch, runner)
+    monkeypatch.setenv("VIDEO_EVIDENCE_ALLOWED_HOSTS", configured)
+
+    with pytest.raises(ValueError, match="INVALID_CONFIGURATION") as caught:
+        acquire.pack_url(
+            "https://www.youtube.com/watch?v=abc",
+            tmp_path / "pack",
+            [0],
+            allow_network=True,
+        )
+
+    assert configured not in str(caught.value)
+    assert lookups == []
+    assert runner.calls == []
+
+
+def test_dns_resolution_timeout_is_bounded_and_precedes_dependencies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner = FakeRunner()
+    lookups = _install_tools(monkeypatch, runner)
+    monkeypatch.delenv("VIDEO_EVIDENCE_ALLOWED_HOSTS", raising=False)
+    release = threading.Event()
+
+    def blocked_resolver(*_args: object, **_kwargs: object) -> list[object]:
+        release.wait(2)
+        return _dns_records("8.8.8.8")
+
+    monkeypatch.setattr(acquire, "_DNS_RESOLVER", blocked_resolver, raising=False)
+    monkeypatch.setattr(acquire, "_DNS_TIMEOUT_SECONDS", 0.01, raising=False)
+    started = time.monotonic()
+    try:
+        with pytest.raises(ValueError, match="DNS_RESOLUTION_FAILED"):
+            acquire.pack_url(
+                "https://www.youtube.com/watch?v=abc",
+                tmp_path / "pack",
+                [0],
+                allow_network=True,
+            )
+    finally:
+        release.set()
+
+    assert time.monotonic() - started < 0.5
+    assert lookups == []
+    assert runner.calls == []
+
+
+@pytest.mark.parametrize(
+    ("suffix", "payload"),
+    [
+        (".m3u8", b"binary-looking"),
+        (".pls", b"binary-looking"),
+        (".txt", b"binary-looking"),
+        (".mp4", b"#EXTM3U\nhttps://internal.example/stream"),
+        (".mp4", b"ffconcat version 1.0\nfile '/private/movie'"),
+        (".mp4", b"[playlist]\nFile1=http://internal.example"),
+        (".mp4", b"<ASX><ENTRY href='http://internal.example'/></ASX>"),
+    ],
+)
+def test_local_reference_media_is_rejected_before_any_subprocess(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    suffix: str,
+    payload: bytes,
+) -> None:
+    source = tmp_path / f"source{suffix}"
+    source.write_bytes(payload)
+    runner = FakeRunner()
+    lookups = _install_tools(monkeypatch, runner)
+
+    with pytest.raises(ValueError, match="UNSAFE_MEDIA_REFERENCE"):
+        acquire.pack_local(source, tmp_path / "pack", [0])
+
+    assert lookups == []
+    assert runner.calls == []
+
+
+@pytest.mark.parametrize("kind", ["extension", "header"])
+def test_downloaded_reference_media_never_reaches_ffmpeg(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    kind: str,
+) -> None:
+    def download(template: Path, _url: str) -> None:
+        if kind == "extension":
+            Path(str(template).replace("%(ext)s", "m3u8")).write_bytes(b"playlist")
+        else:
+            Path(str(template).replace("%(ext)s", "mp4")).write_bytes(
+                b"#EXTM3U\nhttp://internal.example/stream"
+            )
+
+    runner = FakeRunner(download_action=download)
+    _install_tools(monkeypatch, runner)
+
+    with pytest.raises(ValueError, match="UNSAFE_MEDIA_REFERENCE"):
+        acquire.pack_url(
+            "https://example.com/video",
+            tmp_path / "pack",
+            [0],
+            allow_network=True,
+        )
+
+    assert all(Path(argv[0]).name != "ffmpeg" for argv, _kwargs in runner.calls)
+
+
+def test_ctime_only_source_mutation_is_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"unchanged bytes")
+    before = source.stat()
+
+    def mutate_ctime(argv: list[str]) -> None:
+        os.link(source, tmp_path / "new-hardlink.mp4")
+        after = source.stat()
+        assert after.st_size == before.st_size
+        assert after.st_mtime_ns == before.st_mtime_ns
+        assert after.st_ctime_ns != before.st_ctime_ns
+        Path(argv[-1]).write_bytes(_png_bytes())
+
+    runner = FakeRunner(extraction_action=mutate_ctime)
+    _install_tools(monkeypatch, runner)
+
+    with pytest.raises(ValueError, match="ACQUISITION_FAILED"):
+        acquire.pack_local(source, tmp_path / "pack", [0])
+
+
+def test_production_supervisor_bounds_stdout_and_stderr(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(acquire, "_RUNNER", None, raising=False)
+    script = (
+        "import os;"
+        "os.write(1,b'A'*200000);"
+        "os.write(2,b'B'*200000)"
+    )
+
+    result = acquire._invoke([sys.executable, "-c", script])
+
+    assert result.returncode == 0
+    assert len(result.stdout.encode()) == 65_536
+    assert len(result.stderr.encode()) == 65_536
+
+
+class _TimeoutProcess:
+    def __init__(self) -> None:
+        self.pid = 42_424
+        self.stdout = io.BytesIO(b"noisy output")
+        self.stderr = io.BytesIO(b"private failure")
+        self.returncode: int | None = None
+        self.wait_calls: list[float | None] = []
+
+    def wait(self, timeout: float | None = None) -> int:
+        self.wait_calls.append(timeout)
+        if len(self.wait_calls) == 1:
+            raise subprocess.TimeoutExpired(["fake-tool"], timeout)
+        self.returncode = -signal.SIGKILL
+        return self.returncode
+
+    def poll(self) -> int | None:
+        return self.returncode
+
+
+def test_supervisor_timeout_kills_process_group_and_reaps(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    process = _TimeoutProcess()
+    popen_kwargs: dict[str, object] = {}
+    signals: list[tuple[int, int]] = []
+
+    def fake_popen(_args: Sequence[str], **kwargs: object) -> _TimeoutProcess:
+        popen_kwargs.update(kwargs)
+        return process
+
+    monkeypatch.setattr(acquire, "_RUNNER", None, raising=False)
+    monkeypatch.setattr(acquire.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(acquire.os, "killpg", lambda pid, sig: signals.append((pid, sig)))
+
+    with pytest.raises(subprocess.TimeoutExpired):
+        acquire._invoke(["fake-tool"])
+
+    assert popen_kwargs["shell"] is False
+    assert popen_kwargs["start_new_session"] is True
+    assert signals == [
+        (process.pid, signal.SIGTERM),
+        (process.pid, signal.SIGKILL),
+    ]
+    assert len(process.wait_calls) >= 2
+    assert process.wait_calls[-1] is None
+
+
+@pytest.mark.parametrize("replacement", [False, True])
+def test_keep_source_parent_swap_fails_and_cleans_through_anchored_fd(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    replacement: bool,
+) -> None:
+    base = tmp_path / "base"
+    parent = base / "original"
+    moved = base / "moved"
+    parent.mkdir(parents=True)
+    output = parent / "pack"
+    runner = FakeRunner()
+    _install_tools(monkeypatch, runner)
+
+    def swapping_import(
+        _inputs: Sequence[FrameInput],
+        _output_dir: Path,
+        _metadata: Mapping[str, object],
+    ) -> Path:
+        os.rename(parent, moved)
+        if replacement:
+            parent.mkdir()
+        return output
+
+    monkeypatch.setattr(acquire, "import_frames", swapping_import)
+
+    with pytest.raises(ValueError, match="OUTPUT_PARENT_CHANGED"):
+        acquire.pack_url(
+            "https://example.com/video",
+            output,
+            [0],
+            allow_network=True,
+            keep_source=True,
+        )
+
+    assert not os.path.lexists(moved / "pack.source.mp4")
+    assert not os.path.lexists(parent / "pack.source.mp4")
+
+
+def test_same_url_with_different_media_has_distinct_opaque_provenance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payloads = iter((b"first media bytes", b"second media bytes"))
+
+    def download(template: Path, _url: str) -> None:
+        Path(str(template).replace("%(ext)s", "mp4")).write_bytes(next(payloads))
+
+    runner = FakeRunner(download_action=download)
+    _install_tools(monkeypatch, runner)
+    manifests: list[dict[str, object]] = []
+
+    def capture(
+        _inputs: Sequence[FrameInput],
+        output_dir: Path,
+        metadata: Mapping[str, object],
+    ) -> Path:
+        manifests.append(json.loads(json.dumps(metadata)))
+        output_dir.mkdir()
+        return output_dir
+
+    monkeypatch.setattr(acquire, "import_frames", capture)
+    url = "https://example.com/watch?v=private-video-id"
+
+    for index in range(2):
+        acquire.pack_url(
+            url,
+            tmp_path / f"pack-{index}",
+            [0],
+            allow_network=True,
+        )
+
+    assert manifests[0]["pack_id"] != manifests[1]["pack_id"]
+    assert manifests[0]["source"]["locator"] != manifests[1]["source"]["locator"]
+    assert "private-video-id" not in json.dumps(manifests)
 
 
 def test_doctor_reports_python_and_sanitized_tool_versions_without_network(
@@ -441,16 +887,20 @@ def test_pack_local_uses_held_fd_exact_ffmpeg_order_and_import_frames(
     for index, ((argv, kwargs), seek) in enumerate(
         zip(extraction_calls, seek_values, strict=True), start=1
     ):
-        assert argv[:6] == [
+        assert argv[:10] == [
             _FFMPEG,
             "-nostdin",
             "-hide_banner",
             "-loglevel",
             "error",
+            "-protocol_blacklist",
+            "http,https,tcp,tls,udp,ftp,sftp,rtmp,rtsp,concat,subfile,crypto,data",
+            "-safe",
+            "1",
             "-i",
         ]
-        assert re.fullmatch(r"/(?:dev/fd|proc/self/fd)/[0-9]+", argv[6])
-        assert argv[7:-1] == [
+        assert re.fullmatch(r"/(?:dev/fd|proc/self/fd)/[0-9]+", argv[10])
+        assert argv[11:-1] == [
             "-ss",
             seek,
             "-frames:v",
@@ -461,7 +911,7 @@ def test_pack_local_uses_held_fd_exact_ffmpeg_order_and_import_frames(
         ]
         assert Path(argv[-1]).name == f"frame-{index:03d}-{[0, 1234, 61005][index - 1]:012d}.png"
         assert os.fspath(source) not in argv
-        passed_fd = int(Path(argv[6]).name)
+        passed_fd = int(Path(argv[10]).name)
         _assert_safe_subprocess_kwargs(kwargs, pass_fds=(passed_fd,))
 
     inputs = captured["inputs"]
@@ -491,7 +941,7 @@ def test_pack_local_uses_held_fd_exact_ffmpeg_order_and_import_frames(
 
 
 @pytest.mark.skipif(os.name != "posix", reason="fd-backed extraction is POSIX-only")
-def test_local_fd_stays_bound_when_caller_path_is_replaced(
+def test_local_fd_path_replacement_uses_open_file_but_fails_ctime_revalidation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     source = tmp_path / "video.mp4"
@@ -512,14 +962,11 @@ def test_local_fd_stays_bound_when_caller_path_is_replaced(
     captured: dict[str, object] = {}
     monkeypatch.setattr(acquire, "import_frames", _capturing_importer(captured))
 
-    acquire.pack_local(source, tmp_path / "pack", [0])
+    with pytest.raises(ValueError, match="ACQUISITION_FAILED"):
+        acquire.pack_local(source, tmp_path / "pack", [0])
 
     assert observed == [original]
-    metadata = captured["metadata"]
-    assert isinstance(metadata, dict)
-    assert metadata["source"]["locator"] == (
-        f"local:sha256:{hashlib.sha256(original).hexdigest()[:16]}"
-    )
+    assert captured == {}
 
 
 @pytest.mark.skipif(os.name != "posix", reason="fd-backed extraction is POSIX-only")
@@ -575,7 +1022,7 @@ def test_pack_url_uses_safe_ytdlp_command_opaque_metadata_and_import_frames(
     download_calls = _actual_calls(runner, "yt-dlp")
     assert len(download_calls) == 1
     download_argv, download_kwargs = download_calls[0]
-    assert download_argv[:11] == [
+    expected_prefix = [
         _YT_DLP,
         "--ignore-config",
         "--no-playlist",
@@ -586,11 +1033,27 @@ def test_pack_url_uses_safe_ytdlp_command_opaque_metadata_and_import_frames(
         "--no-write-subs",
         "--no-write-auto-subs",
         "--no-part",
+        "--proxy",
+        "",
+        "--socket-timeout",
+        "10",
+        "--retries",
+        "0",
+        "--fragment-retries",
+        "0",
+        "--extractor-retries",
+        "0",
+        "--file-access-retries",
+        "0",
+        "--no-geo-bypass",
+        "--compat-options",
+        "no-youtube-channel-redirect",
         "--output",
     ]
-    template = Path(download_argv[11])
+    assert download_argv[: len(expected_prefix)] == expected_prefix
+    template = Path(download_argv[len(expected_prefix)])
     assert template.name == "source.%(ext)s"
-    assert download_argv[12:] == ["--", url]
+    assert download_argv[len(expected_prefix) + 1 :] == ["--", url]
     assert not any(
         option in download_argv
         for option in ("--cookies", "--cookies-from-browser", "--config-locations")
@@ -607,7 +1070,11 @@ def test_pack_url_uses_safe_ytdlp_command_opaque_metadata_and_import_frames(
 
     metadata = captured["metadata"]
     assert isinstance(metadata, dict)
-    digest = hashlib.sha256(url.encode("utf-8")).hexdigest()
+    url_digest = hashlib.sha256(url.encode("utf-8")).hexdigest()
+    media_digest = hashlib.sha256(source_bytes).hexdigest()
+    digest = hashlib.sha256(
+        f"url:{url_digest}:media:{media_digest}".encode("ascii")
+    ).hexdigest()
     assert metadata["source"] == {
         "type": "url",
         "locator": f"url:sha256:{digest[:16]}",
@@ -703,7 +1170,7 @@ def test_url_subprocess_failure_is_bounded_and_redacts_url_paths_and_controls(
         acquire.pack_url(url, tmp_path / "pack", [0], allow_network=True)
 
     message = str(caught.value)
-    assert message.startswith("ACQUISITION_FAILED: yt-dlp exited with return code 19")
+    assert message == "ACQUISITION_FAILED: yt-dlp exited with return code 19"
     assert url not in message
     assert os.fspath(tmp_path) not in message
     assert _YT_DLP not in message
@@ -746,7 +1213,7 @@ def test_local_ffmpeg_failure_cleans_frames_and_sanitizes_user_path(
         acquire.pack_local(source, tmp_path / "pack", [0])
 
     message = str(caught.value)
-    assert message.startswith("ACQUISITION_FAILED: ffmpeg exited with return code 23")
+    assert message == "ACQUISITION_FAILED: ffmpeg exited with return code 23"
     assert os.fspath(source) not in message
     assert os.fspath(tmp_path) not in message
     assert all(not root.exists() for root in runner.temp_roots)

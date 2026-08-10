@@ -6,10 +6,13 @@ import ipaddress
 import os
 import platform
 import re
+import signal
 import shutil
+import socket
 import stat
 import subprocess
 import tempfile
+import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -22,6 +25,10 @@ from .pack import FrameInput, import_frames
 
 
 _SUBPROCESS_TIMEOUT_SECONDS = 30
+_DNS_TIMEOUT_SECONDS = 5
+_PROCESS_STOP_GRACE_SECONDS = 0.25
+_DRAIN_JOIN_SECONDS = 1
+_MAX_CAPTURE_BYTES = 64 * 1024
 _MAX_RECEIPT_CHARS = 240
 _MAX_URL_CHARS = 2_048
 _COPY_CHUNK_BYTES = 1024 * 1024
@@ -36,7 +43,55 @@ _UNRESERVED = frozenset(
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
 )
 
-_StatIdentity = tuple[int, int, int, int, int]
+_DEFAULT_EXACT_HOSTS = frozenset({"youtu.be"})
+_DEFAULT_SUFFIX_HOSTS = frozenset(
+    {"youtube.com", "youtube-nocookie.com", "vimeo.com"}
+)
+_REFERENCE_SUFFIXES = frozenset(
+    {
+        ".asx",
+        ".concat",
+        ".ffconcat",
+        ".m3u",
+        ".m3u8",
+        ".pls",
+        ".ram",
+        ".smi",
+        ".smil",
+        ".strm",
+        ".txt",
+        ".url",
+        ".xspf",
+    }
+)
+_REFERENCE_PREFIXES = (
+    b"#extm3u",
+    b"ffconcat version",
+    b"[playlist]",
+    b"[internetshortcut]",
+    b"<asx",
+    b"<playlist",
+    b"<smil",
+    b"concat:",
+    b"crypto:",
+    b"data:",
+    b"file:",
+    b"ftp://",
+    b"http://",
+    b"https://",
+    b"rtmp://",
+    b"rtsp://",
+    b"sftp://",
+    b"subfile:",
+)
+_FFMPEG_PROTOCOL_BLACKLIST = (
+    "http,https,tcp,tls,udp,ftp,sftp,rtmp,rtsp,concat,subfile,crypto,data"
+)
+
+_RUNNER = None
+_DNS_RESOLVER = socket.getaddrinfo
+
+_StatIdentity = tuple[int, int, int, int, int, int]
 _NodeIdentity = tuple[int, int]
 
 
@@ -49,7 +104,10 @@ class _OpenSource:
 
 @dataclass(frozen=True)
 class _PreservedSource:
-    path: Path
+    parent_descriptor: int
+    parent_path: Path
+    parent_identity: _NodeIdentity
+    name: str
     identity: _NodeIdentity
 
 
@@ -60,6 +118,7 @@ def _stat_identity(value: os.stat_result) -> _StatIdentity:
         value.st_mode,
         value.st_size,
         value.st_mtime_ns,
+        value.st_ctime_ns,
     )
 
 
@@ -100,21 +159,152 @@ def _safe_first_line(
     return first[:_MAX_RECEIPT_CHARS]
 
 
+class _BoundedCollector:
+    def __init__(self) -> None:
+        self.retained = bytearray()
+
+    def drain(self, stream: object) -> None:
+        try:
+            while True:
+                chunk = stream.read(8 * 1024)  # type: ignore[attr-defined]
+                if not chunk:
+                    break
+                if isinstance(chunk, str):
+                    chunk = chunk.encode("utf-8", errors="replace")
+                remaining = _MAX_CAPTURE_BYTES - len(self.retained)
+                if remaining > 0:
+                    self.retained.extend(chunk[:remaining])
+        finally:
+            try:
+                stream.close()  # type: ignore[attr-defined]
+            except (AttributeError, OSError):
+                pass
+
+    def text(self) -> str:
+        return bytes(self.retained).decode("utf-8", errors="replace")
+
+
+def _signal_process_group(process: object, signal_number: int) -> None:
+    try:
+        os.killpg(process.pid, signal_number)  # type: ignore[attr-defined]
+    except (AttributeError, OSError, ProcessLookupError):
+        try:
+            if signal_number == signal.SIGTERM:
+                process.terminate()  # type: ignore[attr-defined]
+            else:
+                process.kill()  # type: ignore[attr-defined]
+        except (AttributeError, OSError, ProcessLookupError):
+            pass
+
+
+def _stop_process_group(process: object) -> None:
+    _signal_process_group(process, signal.SIGTERM)
+    try:
+        process.wait(timeout=_PROCESS_STOP_GRACE_SECONDS)  # type: ignore[attr-defined]
+    except (subprocess.TimeoutExpired, AttributeError, OSError):
+        pass
+    _signal_process_group(process, signal.SIGKILL)
+    try:
+        process.wait()  # type: ignore[attr-defined]
+    except (AttributeError, OSError):
+        pass
+
+
+def _bounded_result(
+    result: subprocess.CompletedProcess[object],
+) -> subprocess.CompletedProcess[str]:
+    def bounded(value: object) -> str:
+        if isinstance(value, bytes):
+            raw = value
+        elif isinstance(value, str):
+            raw = value.encode("utf-8", errors="replace")
+        elif value is None:
+            raw = b""
+        else:
+            raw = str(value).encode("utf-8", errors="replace")
+        return raw[:_MAX_CAPTURE_BYTES].decode("utf-8", errors="replace")
+
+    return subprocess.CompletedProcess(
+        result.args,
+        result.returncode,
+        bounded(result.stdout),
+        bounded(result.stderr),
+    )
+
+
 def _invoke(
     args: Sequence[str],
     *,
     pass_fds: tuple[int, ...] = (),
 ) -> subprocess.CompletedProcess[str]:
-    """Invoke one bounded command without a shell."""
-    return subprocess.run(
-        list(args),
+    """Invoke one bounded command without a shell and supervise its process group."""
+    argv = list(args)
+    if _RUNNER is not None:
+        result = _RUNNER(
+            argv,
+            shell=False,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=_SUBPROCESS_TIMEOUT_SECONDS,
+            pass_fds=pass_fds,
+        )
+        return _bounded_result(result)
+
+    process = subprocess.Popen(
+        argv,
         shell=False,
-        check=False,
-        capture_output=True,
-        text=True,
-        timeout=_SUBPROCESS_TIMEOUT_SECONDS,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        close_fds=True,
         pass_fds=pass_fds,
+        start_new_session=True,
     )
+    stdout = _BoundedCollector()
+    stderr = _BoundedCollector()
+    stdout_thread = threading.Thread(
+        target=stdout.drain,
+        args=(process.stdout,),
+        daemon=True,
+        name="video-evidence-stdout",
+    )
+    stderr_thread = threading.Thread(
+        target=stderr.drain,
+        args=(process.stderr,),
+        daemon=True,
+        name="video-evidence-stderr",
+    )
+    stdout_thread.start()
+    stderr_thread.start()
+    try:
+        returncode = process.wait(timeout=_SUBPROCESS_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        _stop_process_group(process)
+        stdout_thread.join(_DRAIN_JOIN_SECONDS)
+        stderr_thread.join(_DRAIN_JOIN_SECONDS)
+        raise subprocess.TimeoutExpired(
+            argv,
+            _SUBPROCESS_TIMEOUT_SECONDS,
+            output=stdout.text(),
+            stderr=stderr.text(),
+        ) from None
+    except BaseException:
+        _stop_process_group(process)
+        stdout_thread.join(_DRAIN_JOIN_SECONDS)
+        stderr_thread.join(_DRAIN_JOIN_SECONDS)
+        raise
+
+    if returncode != 0:
+        _stop_process_group(process)
+    stdout_thread.join(_DRAIN_JOIN_SECONDS)
+    stderr_thread.join(_DRAIN_JOIN_SECONDS)
+    if stdout_thread.is_alive() or stderr_thread.is_alive():
+        _stop_process_group(process)
+        stdout_thread.join(_DRAIN_JOIN_SECONDS)
+        stderr_thread.join(_DRAIN_JOIN_SECONDS)
+        raise subprocess.TimeoutExpired(argv, _SUBPROCESS_TIMEOUT_SECONDS)
+    return subprocess.CompletedProcess(argv, returncode, stdout.text(), stderr.text())
 
 
 def _run_checked(
@@ -133,10 +323,8 @@ def _run_checked(
 
     if not isinstance(result.returncode, int) or result.returncode != 0:
         returncode = result.returncode if isinstance(result.returncode, int) else "unknown"
-        detail = _safe_first_line(result.stderr, secrets=secrets)
-        suffix = f": {detail}" if detail else ""
         raise ValueError(
-            f"ACQUISITION_FAILED: {tool} exited with return code {returncode}{suffix}"
+            f"ACQUISITION_FAILED: {tool} exited with return code {returncode}"
         )
     return result
 
@@ -313,6 +501,117 @@ def _validate_url(url: str) -> str:
     return url
 
 
+def _valid_configured_host(value: str) -> bool:
+    if not value or not value.isascii() or value != value.lower():
+        return False
+    if any(character.isspace() or ord(character) < 0x20 for character in value):
+        return False
+    try:
+        ipaddress.ip_address(value)
+    except ValueError:
+        pass
+    else:
+        return False
+    return (
+        "." in value
+        and value != "localhost"
+        and _normalized_host(value) == value
+    )
+
+
+def _allowed_hosts() -> tuple[frozenset[str], frozenset[str]]:
+    exact = set(_DEFAULT_EXACT_HOSTS)
+    suffixes = set(_DEFAULT_SUFFIX_HOSTS)
+    configured = os.environ.get("VIDEO_EVIDENCE_ALLOWED_HOSTS")
+    if configured is None or configured == "":
+        return frozenset(exact), frozenset(suffixes)
+    values = configured.split(",")
+    if any(not value or value != value.strip() for value in values):
+        raise ValueError(
+            "INVALID_CONFIGURATION: VIDEO_EVIDENCE_ALLOWED_HOSTS is invalid"
+        )
+    for value in values:
+        is_suffix = value.startswith(".")
+        host = value[1:] if is_suffix else value
+        if not _valid_configured_host(host):
+            raise ValueError(
+                "INVALID_CONFIGURATION: VIDEO_EVIDENCE_ALLOWED_HOSTS is invalid"
+            )
+        (suffixes if is_suffix else exact).add(host)
+    return frozenset(exact), frozenset(suffixes)
+
+
+def _resolve_with_timeout(hostname: str) -> tuple[object, ...]:
+    completed = threading.Event()
+    result: dict[str, object] = {}
+
+    def resolve() -> None:
+        try:
+            result["records"] = tuple(
+                _DNS_RESOLVER(hostname, None, type=socket.SOCK_STREAM)
+            )
+        except BaseException:
+            result["failed"] = True
+        finally:
+            completed.set()
+
+    thread = threading.Thread(
+        target=resolve,
+        daemon=True,
+        name="video-evidence-dns",
+    )
+    thread.start()
+    if not completed.wait(_DNS_TIMEOUT_SECONDS):
+        raise ValueError("DNS_RESOLUTION_FAILED: host resolution timed out")
+    records = result.get("records")
+    if not isinstance(records, tuple) or not records:
+        raise ValueError("DNS_RESOLUTION_FAILED: host resolution failed")
+    return records
+
+
+def _authorize_url_destination(url: str) -> None:
+    parsed = urlsplit(url)
+    assert parsed.hostname is not None
+    hostname = parsed.hostname
+    try:
+        ipaddress.ip_address(hostname)
+    except ValueError:
+        pass
+    else:
+        raise ValueError("NETWORK_DESTINATION_DENIED: URL host is not allowed")
+
+    exact, suffixes = _allowed_hosts()
+    if hostname not in exact and not any(
+        hostname == suffix or hostname.endswith(f".{suffix}")
+        for suffix in suffixes
+    ):
+        raise ValueError("NETWORK_DESTINATION_DENIED: URL host is not allowed")
+
+    addresses: set[str] = set()
+    for record in _resolve_with_timeout(hostname):
+        try:
+            sockaddr = record[4]  # type: ignore[index]
+            address = sockaddr[0]  # type: ignore[index]
+            parsed_address = ipaddress.ip_address(address)
+        except (IndexError, TypeError, ValueError):
+            raise ValueError("DNS_RESOLUTION_FAILED: invalid resolver result") from None
+        addresses.add(str(parsed_address))
+        if (
+            not parsed_address.is_global
+            or parsed_address.is_loopback
+            or parsed_address.is_private
+            or parsed_address.is_link_local
+            or parsed_address.is_multicast
+            or parsed_address.is_reserved
+            or parsed_address.is_unspecified
+        ):
+            raise ValueError(
+                "NETWORK_DESTINATION_DENIED: URL host resolved to a non-global address"
+            )
+    if not addresses:
+        raise ValueError("DNS_RESOLUTION_FAILED: host resolution returned no addresses")
+
+
 def _descriptor_digest(descriptor: int) -> str:
     digest = sha256()
     os.lseek(descriptor, 0, os.SEEK_SET)
@@ -385,6 +684,24 @@ def _assert_source_unchanged(source: _OpenSource) -> None:
         raise ValueError("ACQUISITION_FAILED: source changed during extraction")
 
 
+def _reject_reference_media(source: _OpenSource, suffix: str) -> None:
+    if suffix.lower() in _REFERENCE_SUFFIXES:
+        raise ValueError("UNSAFE_MEDIA_REFERENCE: playlist-like extension is forbidden")
+    try:
+        if hasattr(os, "pread"):
+            prefix = os.pread(source.descriptor, 4_096, 0)
+        else:  # pragma: no cover - acquisition is POSIX and supported targets have pread
+            os.lseek(source.descriptor, 0, os.SEEK_SET)
+            prefix = os.read(source.descriptor, 4_096)
+            os.lseek(source.descriptor, 0, os.SEEK_SET)
+    except OSError:
+        raise ValueError("UNSAFE_MEDIA_REFERENCE: media header cannot be inspected") from None
+    normalized = prefix.lstrip(b"\xef\xbb\xbf\x00\t\r\n ").lower()
+    if any(normalized.startswith(marker) for marker in _REFERENCE_PREFIXES):
+        raise ValueError("UNSAFE_MEDIA_REFERENCE: playlist-like header is forbidden")
+    _assert_source_unchanged(source)
+
+
 def _fd_reference(source: _OpenSource) -> str:
     try:
         os.lseek(source.descriptor, 0, os.SEEK_SET)
@@ -446,6 +763,10 @@ def _extract_frames(
             "-hide_banner",
             "-loglevel",
             "error",
+            "-protocol_blacklist",
+            _FFMPEG_PROTOCOL_BLACKLIST,
+            "-safe",
+            "1",
             "-i",
             source_reference,
             "-ss",
@@ -560,6 +881,11 @@ def _resolve_download(temp_root: Path, download_dir: Path) -> tuple[_OpenSource,
         if str(exc).startswith("PLATFORM_UNSAFE"):
             raise
         raise ValueError("ACQUISITION_FAILED: downloaded source is unsafe") from None
+    try:
+        _reject_reference_media(source, suffix)
+    except BaseException:
+        os.close(source.descriptor)
+        raise
     return source, suffix
 
 
@@ -594,14 +920,27 @@ def _preserve_source(
     if not output.name or _SAFE_SUFFIX.fullmatch(suffix) is None:
         raise ValueError("INVALID_OUTPUT: preserved source destination is invalid")
     name = f"{output.name}.source{suffix}"
+    parent_path = Path(os.path.abspath(output.parent))
     try:
-        parent_fd = os.open(output.parent, _directory_flags())
+        parent_fd = os.open(parent_path, _directory_flags())
     except OSError:
         raise ValueError("INVALID_OUTPUT: output parent must be a no-follow directory") from None
 
     destination_fd: int | None = None
     created_identity: _NodeIdentity | None = None
+    keep_parent_open = False
     try:
+        retained_parent = os.fstat(parent_fd)
+        try:
+            named_parent = os.stat(parent_path, follow_symlinks=False)
+        except OSError:
+            raise ValueError("OUTPUT_PARENT_CHANGED: output parent is unavailable") from None
+        if (
+            not stat.S_ISDIR(named_parent.st_mode)
+            or stat.S_ISLNK(named_parent.st_mode)
+            or _node_identity(named_parent) != _node_identity(retained_parent)
+        ):
+            raise ValueError("OUTPUT_PARENT_CHANGED: output parent identity changed")
         try:
             os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
         except FileNotFoundError:
@@ -638,7 +977,14 @@ def _preserve_source(
         final = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
         if _node_identity(final) != created_identity or not stat.S_ISREG(final.st_mode):
             raise OSError("preserved source identity changed")
-        return _PreservedSource(output.parent / name, created_identity)
+        keep_parent_open = True
+        return _PreservedSource(
+            parent_descriptor=parent_fd,
+            parent_path=parent_path,
+            parent_identity=_node_identity(retained_parent),
+            name=name,
+            identity=created_identity,
+        )
     except BaseException as exc:
         if destination_fd is not None:
             try:
@@ -654,27 +1000,29 @@ def _preserve_source(
             except OSError:
                 pass
         if isinstance(exc, ValueError) and str(exc).startswith(
-            ("OUTPUT_EXISTS", "INVALID_OUTPUT", "PLATFORM_UNSAFE", "ACQUISITION_FAILED")
+            (
+                "OUTPUT_EXISTS",
+                "INVALID_OUTPUT",
+                "OUTPUT_PARENT_CHANGED",
+                "PLATFORM_UNSAFE",
+                "ACQUISITION_FAILED",
+            )
         ):
             raise
         if isinstance(exc, (KeyboardInterrupt, SystemExit)):
             raise
         raise ValueError("ACQUISITION_FAILED: preserved source copy failed") from None
     finally:
-        os.close(parent_fd)
+        if not keep_parent_open:
+            os.close(parent_fd)
 
 
 def _remove_preserved_source(preserved: _PreservedSource, error: BaseException) -> None:
     try:
-        parent_fd = os.open(preserved.path.parent, _directory_flags())
-    except (OSError, ValueError):
-        error.add_note("PRESERVED_SOURCE_CLEANUP_FAILED")
-        return
-    try:
         try:
             current = os.stat(
-                preserved.path.name,
-                dir_fd=parent_fd,
+                preserved.name,
+                dir_fd=preserved.parent_descriptor,
                 follow_symlinks=False,
             )
         except FileNotFoundError:
@@ -682,12 +1030,25 @@ def _remove_preserved_source(preserved: _PreservedSource, error: BaseException) 
         if _node_identity(current) != preserved.identity:
             error.add_note("PRESERVED_SOURCE_RETAINED_IDENTITY_CHANGED")
             return
-        os.unlink(preserved.path.name, dir_fd=parent_fd)
-        os.fsync(parent_fd)
+        os.unlink(preserved.name, dir_fd=preserved.parent_descriptor)
+        os.fsync(preserved.parent_descriptor)
     except OSError:
         error.add_note("PRESERVED_SOURCE_CLEANUP_FAILED")
-    finally:
-        os.close(parent_fd)
+
+
+def _assert_output_parent_anchored(preserved: _PreservedSource) -> None:
+    try:
+        retained = os.fstat(preserved.parent_descriptor)
+        named = os.stat(preserved.parent_path, follow_symlinks=False)
+    except OSError:
+        raise ValueError("OUTPUT_PARENT_CHANGED: output parent is unavailable") from None
+    if (
+        not stat.S_ISDIR(named.st_mode)
+        or stat.S_ISLNK(named.st_mode)
+        or _node_identity(retained) != preserved.parent_identity
+        or _node_identity(named) != preserved.parent_identity
+    ):
+        raise ValueError("OUTPUT_PARENT_CHANGED: output parent identity changed")
 
 
 def pack_local(
@@ -699,6 +1060,7 @@ def pack_local(
     requested = _validate_timestamps(timestamps)
     source = _open_regular_source(video_path)
     try:
+        _reject_reference_media(source, Path(video_path).suffix)
         ffmpeg = _require_tool("ffmpeg")
         ffmpeg_version = _required_version("ffmpeg", ffmpeg)
         with _temporary_root() as temporary:
@@ -730,11 +1092,11 @@ def pack_url(
     normalized_url = _validate_url(url)
     if not isinstance(keep_source, bool):
         raise ValueError("INVALID_INPUT: keep_source must be a bool")
+    _authorize_url_destination(normalized_url)
 
     yt_dlp = _require_tool("yt-dlp")
     ffmpeg = _require_tool("ffmpeg")
     yt_dlp_version = _required_version("yt-dlp", yt_dlp)
-    ffmpeg_version = _required_version("ffmpeg", ffmpeg)
     url_digest = sha256(normalized_url.encode("utf-8")).hexdigest()
 
     source: _OpenSource | None = None
@@ -758,6 +1120,21 @@ def pack_url(
                 "--no-write-subs",
                 "--no-write-auto-subs",
                 "--no-part",
+                "--proxy",
+                "",
+                "--socket-timeout",
+                "10",
+                "--retries",
+                "0",
+                "--fragment-retries",
+                "0",
+                "--extractor-retries",
+                "0",
+                "--file-access-retries",
+                "0",
+                "--no-geo-bypass",
+                "--compat-options",
+                "no-youtube-channel-redirect",
                 "--output",
                 os.fspath(template),
                 "--",
@@ -769,13 +1146,18 @@ def pack_url(
                 secrets=(normalized_url, yt_dlp, template, temp_root),
             )
             source, suffix = _resolve_download(temp_root, download_dir)
+            ffmpeg_version = _required_version("ffmpeg", ffmpeg)
             frames = _extract_frames(ffmpeg, source, temp_root, requested)
 
             if keep_source:
                 preserved = _preserve_source(source, Path(output_dir), suffix)
+                _assert_output_parent_anchored(preserved)
+            provenance_digest = sha256(
+                f"url:{url_digest}:media:{source.digest}".encode("ascii")
+            ).hexdigest()
             metadata = _metadata(
                 source_type="url",
-                digest=url_digest,
+                digest=provenance_digest,
                 timestamps=requested,
                 tools={
                     "yt-dlp": yt_dlp_version,
@@ -783,6 +1165,8 @@ def pack_url(
                 },
             )
             result = import_frames(frames, Path(output_dir), metadata)
+            if preserved is not None:
+                _assert_output_parent_anchored(preserved)
             succeeded = True
             return result
     except BaseException as exc:
@@ -790,5 +1174,7 @@ def pack_url(
             _remove_preserved_source(preserved, exc)
         raise
     finally:
+        if preserved is not None:
+            os.close(preserved.parent_descriptor)
         if source is not None:
             os.close(source.descriptor)
