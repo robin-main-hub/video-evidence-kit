@@ -533,6 +533,119 @@ def build_manifest(
         os.close(root_fd)
 
 
+def _build_manifest_fd(
+    root_fd: int,
+    metadata: Mapping[str, object],
+    frame_specs: Sequence[Mapping[str, object]],
+) -> dict[str, object]:
+    """Seal frames through a caller-retained pack-root descriptor.
+
+    This private entry point exists for staging workflows that must not resolve the
+    pack root through a mutable pathname.  The public ``build_manifest`` contract
+    remains path based and unchanged.
+    """
+    retained_root = os.fstat(root_fd)
+    if not stat.S_ISDIR(retained_root.st_mode):
+        raise ValueError("pack root descriptor must name a directory")
+    if not isinstance(metadata, Mapping):
+        raise ValueError("metadata must be an object")
+    if isinstance(frame_specs, (str, bytes)) or not isinstance(frame_specs, Sequence):
+        raise ValueError("frame specifications must be a sequence")
+    if not frame_specs:
+        raise ValueError("at least one frame is required")
+    if len(frame_specs) > MAX_FRAMES:
+        raise ValueError(f"v1 packs support at most {MAX_FRAMES} frames")
+
+    pack_id = metadata.get("pack_id")
+    created_at = metadata.get("created_at")
+    if not _is_safe_pack_id(pack_id):
+        raise ValueError("metadata pack_id must be a nonempty safe identifier")
+    if not _is_utc_rfc3339(created_at):
+        raise ValueError("metadata created_at must be a UTC RFC3339 string")
+
+    frames: list[dict[str, object]] = []
+    previous_timestamp: int | None = None
+    declared_files: set[str] = set()
+    cache: dict[_StatSignature, _FileSnapshot] = {}
+    errors: list[str] = []
+    for index, spec in enumerate(frame_specs, start=1):
+        if not isinstance(spec, Mapping):
+            raise ValueError(f"frame {index} specification must be an object")
+        timestamp_ms = spec.get("timestamp_ms")
+        if not _is_int(timestamp_ms) or timestamp_ms < 0:
+            raise ValueError(f"frame {index} timestamp_ms must be nonnegative")
+        if previous_timestamp is not None and timestamp_ms <= previous_timestamp:
+            raise ValueError("frame timestamps must be strictly increasing")
+        previous_timestamp = timestamp_ms
+
+        supplied_path = _spec_path(spec, "frame")
+        if not isinstance(supplied_path, (str, os.PathLike)):
+            raise ValueError("frame path must be a string or path-like value")
+        raw_path = os.fspath(supplied_path)
+        if not isinstance(raw_path, str):
+            raise ValueError("frame path must be text")
+        relative_path = _safe_evidence_path(raw_path, "frames")
+        if relative_path is None:
+            raise ValueError("frame path must be a safe relative frames/*.png path")
+        relative_file = relative_path.as_posix()
+        if relative_file in declared_files:
+            raise ValueError(f"duplicate frame file: {relative_file}")
+        declared_files.add(relative_file)
+
+        snapshot = _read_declared_snapshot(
+            root_fd,
+            relative_path,
+            errors,
+            cache,
+            "FRAME",
+            f"frame {index}",
+        )
+        if snapshot is None or snapshot.png_dimensions is None or errors:
+            details = "; ".join(errors) or f"FRAME_READ: frame {index} unavailable"
+            raise ValueError(f"frame snapshot validation failed: {details}")
+        width, height = snapshot.png_dimensions
+        frames.append(
+            {
+                "id": f"F{index:03d}",
+                "timestamp_ms": timestamp_ms,
+                "timestamp": format_timecode(timestamp_ms),
+                "file": relative_file,
+                "width": width,
+                "height": height,
+                "bytes": snapshot.byte_count,
+                "sha256": snapshot.sha256,
+            }
+        )
+
+    manifest: dict[str, object] = {
+        "schema_version": SCHEMA_VERSION,
+        "pack_id": pack_id,
+        "created_at": created_at,
+        "source": _copy_source(metadata.get("source")),
+        "requested_interval": _copy_requested_interval(
+            metadata.get("requested_interval")
+        ),
+        "frames": frames,
+        "transcript": None,
+        "verification": {
+            "status": "VERIFIED",
+            "verifier_version": VERIFIER_VERSION,
+        },
+    }
+
+    published = _write_new_manifest(root_fd, _canonical_bytes(manifest))
+    report = _verify_pack_fd(root_fd, published)
+    if not report.ok:
+        removed = _unlink_manifest_identity(
+            root_fd, (published.identity[0], published.identity[1])
+        )
+        details = "; ".join(report.errors)
+        if not removed:
+            details = f"{details}; MANIFEST_CLEANUP: created manifest identity changed"
+        raise ValueError(f"manifest self-verification failed: {details}")
+    return manifest
+
+
 def _error(errors: list[str], code: str, message: str) -> None:
     if len(errors) < MAX_ERRORS:
         errors.append(f"{code}: {message}")
