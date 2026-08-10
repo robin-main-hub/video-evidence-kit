@@ -7,6 +7,7 @@ from video_evidence.timecode import format_timecode, parse_timecode
 
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+PNG_MAX_DIMENSION = 0x7FFF_FFFF
 
 
 def _png_header(width: int, height: int) -> bytes:
@@ -84,6 +85,37 @@ def test_read_png_dimensions_reads_signature_and_ihdr(tmp_path: Path) -> None:
     image.write_bytes(_png_header(1_920, 1_080))
 
     assert read_png_dimensions(image) == (1_920, 1_080)
+
+
+@pytest.mark.parametrize(
+    ("width", "height"), [(PNG_MAX_DIMENSION, 1), (1, PNG_MAX_DIMENSION)]
+)
+def test_read_png_dimensions_accepts_maximum_dimension(
+    tmp_path: Path, width: int, height: int
+) -> None:
+    image = tmp_path / "maximum-dimension.png"
+    image.write_bytes(_png_header(width, height))
+
+    assert read_png_dimensions(image) == (width, height)
+
+
+@pytest.mark.parametrize(
+    ("width", "height"),
+    [
+        (0x8000_0000, 1),
+        (0xFFFF_FFFF, 1),
+        (1, 0x8000_0000),
+        (1, 0xFFFF_FFFF),
+    ],
+)
+def test_read_png_dimensions_rejects_dimensions_above_png_limit(
+    tmp_path: Path, width: int, height: int
+) -> None:
+    image = tmp_path / "oversized-dimension.png"
+    image.write_bytes(_png_header(width, height))
+
+    with pytest.raises(ValueError, match="dimensions"):
+        read_png_dimensions(image)
 
 
 def test_read_png_dimensions_rejects_invalid_signature(tmp_path: Path) -> None:

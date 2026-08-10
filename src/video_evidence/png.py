@@ -6,6 +6,7 @@ from typing import BinaryIO
 
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 _IHDR_LENGTH = 13
+_MAX_DIMENSION = 0x7FFF_FFFF
 
 
 def _read_exact(stream: BinaryIO, size: int, description: str) -> bytes:
@@ -36,6 +37,6 @@ def read_png_dimensions(path: Path) -> tuple[int, int]:
 
     width = int.from_bytes(ihdr_data[:4], byteorder="big")
     height = int.from_bytes(ihdr_data[4:8], byteorder="big")
-    if width == 0 or height == 0:
-        raise ValueError("PNG dimensions must be positive and nonzero")
+    if not (1 <= width <= _MAX_DIMENSION and 1 <= height <= _MAX_DIMENSION):
+        raise ValueError(f"PNG dimensions must be between 1 and {_MAX_DIMENSION}")
     return width, height
