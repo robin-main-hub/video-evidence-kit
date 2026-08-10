@@ -208,6 +208,6 @@ The test suite uses synthetic PNGs and fake subprocess runners. No real video, d
 
 ## Scope
 
-Version 0.1 seals PNG frame packs, extracts selected timestamps from local video, acquires authorized URL media through external tools, verifies packs, and generates deterministic analysis handoffs. It is not a video player, semantic judge, hosted storage service, authentication service, or persistent remote MCP service.
+Version 0.1 seals PNG frame packs, extracts selected timestamps from local video, acquires authorized URL media through external tools, verifies packs, and generates deterministic analysis handoffs. The verifier and handoff generator can consume a separately constructed v1 pack with a declared hashed transcript, but public CLI/MCP commands do not acquire, import, or author transcript records. It is not a video player, semantic judge, hosted storage service, authentication service, or persistent remote MCP service.
 
 Licensed under the [MIT License](LICENSE).

@@ -1,6 +1,6 @@
 # Video Evidence Kit — Design
 
-**Status:** approved by user directive  
+**Status:** approved by user directive; v0.1 transcript scope clarified before publication
 **Date:** 2026-08-11  
 **Repository:** `robin-main-hub/video-evidence-kit` (private)
 
@@ -58,11 +58,11 @@ Real packs remain local and are ignored by Git.
 
 ### `video-evidence doctor`
 
-Report Python, `yt-dlp`, and `ffmpeg` availability and whether URL acquisition is enabled. It performs no download.
+Report Python, `yt-dlp`, and `ffmpeg` availability. It performs no download and does not infer whether an operator has authorized network use.
 
 ### `video-evidence pack-url`
 
-Given a URL, interval, and sampling strategy, download to a temporary directory, extract timestamped frames, optionally collect an explicitly requested transcript, create a manifest, verify it, and remove the source media unless `--keep-source` is supplied. Existing output paths fail closed.
+Given a URL and explicit timestamps, download to a temporary directory, extract timestamped frames, create a manifest, verify it, and remove the source media unless `--keep-source` is supplied. Existing output paths fail closed. Version 0.1 does not acquire or import transcripts through CLI or MCP.
 
 ### `video-evidence pack-local`
 
@@ -74,7 +74,7 @@ Create a pack from existing images plus a timestamp map. This is the Stage-04 pa
 
 ### `video-evidence verify`
 
-Validate schema, relative paths, allowed file set, byte counts, SHA-256 values, PNG dimensions, unique frame IDs, strictly increasing timestamps, and optional transcript provenance.
+Validate schema, relative paths, allowed file set, byte counts, SHA-256 values, PNG structure and dimensions, unique frame IDs, strictly increasing timestamps, and a transcript record when one is already declared by an externally constructed v1 pack.
 
 ### `video-evidence handoff`
 
@@ -88,7 +88,6 @@ Each pack contains only:
 manifest.json
 frames/*.png
 transcript/<optional file>
-handoff/<optional generated prompt>
 ```
 
 `manifest.json` records:
@@ -98,7 +97,7 @@ handoff/<optional generated prompt>
 - requested interval
 - acquisition method and tool versions
 - ordered frame IDs, timestamps, relative filenames, dimensions, bytes, and SHA-256
-- optional transcript filename, bytes, SHA-256, format, and explicit inclusion flag
+- a reserved optional transcript filename, bytes, SHA-256, format, and explicit inclusion flag; public v0.1 acquisition/import commands emit `null`
 - creation time and verification status
 
 Credentials, cookies, temporary paths, and source media paths are never serialized.
@@ -107,7 +106,7 @@ Credentials, cookies, temporary paths, and source media paths are never serializ
 
 Generated handoffs distinguish three layers:
 
-1. **Observed:** pixels or supplied transcript text directly support the claim.
+1. **Observed:** pixels, or transcript text when a supplied v1 pack already declares it, directly support the claim.
 2. **Inferred:** a bounded interpretation based on cited evidence.
 3. **Unknown:** evidence is insufficient.
 
@@ -164,4 +163,4 @@ A local acceptance test imports the existing fourteen Scrapling keyframes into a
 
 ## 12. Version-One Scope
 
-Version one supports PNG evidence packs, optional supplied transcripts, local videos, existing frames, and URL acquisition through external `yt-dlp`/`ffmpeg`. It does not provide a web UI, hosted storage, authentication service, automatic semantic scoring, or a persistent MCP daemon.
+Version 0.1 supports PNG evidence packs, local videos, existing frames, and URL acquisition through external `yt-dlp`/`ffmpeg`. Its manifest verifier and handoff generator understand a separately constructed v1 pack that already declares a hashed transcript, but the public CLI and MCP do not acquire, import, or author that transcript record. Transcript production is explicitly deferred. Version 0.1 also does not provide a web UI, hosted storage, authentication service, automatic semantic scoring, or a persistent MCP daemon.

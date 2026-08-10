@@ -328,6 +328,6 @@ python -m build
 
 ## 현재 범위
 
-0.1 버전은 PNG Evidence Pack 봉인, 로컬 영상의 지정 시점 추출, 외부 `yt-dlp`/`ffmpeg`를 통한 허가된 URL 획득, pack 검증, 결정적 분석 handoff를 제공합니다. 영상 플레이어, 자동 의미 판정기, 웹 UI, hosted storage, 인증 서비스, 원격 상시 MCP 서버는 제공하지 않습니다.
+0.1 버전은 PNG Evidence Pack 봉인, 로컬 영상의 지정 시점 추출, 외부 `yt-dlp`/`ffmpeg`를 통한 허가된 URL 획득, pack 검증, 결정적 분석 handoff를 제공합니다. 검증기와 handoff 생성기는 별도로 구성되어 hash가 선언된 transcript 포함 v1 pack을 읽을 수 있지만, 공개 CLI/MCP 명령은 transcript를 획득·가져오기·작성하지 않습니다. 영상 플레이어, 자동 의미 판정기, 웹 UI, hosted storage, 인증 서비스, 원격 상시 MCP 서버는 제공하지 않습니다.
 
 [MIT License](LICENSE)
