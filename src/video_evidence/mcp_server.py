@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import copy
+import json
 import os
 import re
 import sys
@@ -9,7 +11,7 @@ import unicodedata
 from collections.abc import Callable, Sequence
 from datetime import datetime, timezone
 from pathlib import Path, PureWindowsPath
-from typing import TypeVar
+from typing import Any, TypeVar
 
 from . import __version__
 from .acquire import doctor as core_doctor
@@ -23,10 +25,14 @@ from .pack import FrameInput, import_frames as core_import_frames
 
 try:
     from mcp.server import MCPServer
+    from mcp.types import CallToolResult, TextContent, Tool
 except ModuleNotFoundError as error:
     if error.name not in {"mcp", "mcp.server"}:
         raise
     MCPServer = None  # type: ignore[assignment,misc]
+    CallToolResult = None  # type: ignore[assignment,misc]
+    TextContent = None  # type: ignore[assignment,misc]
+    Tool = None  # type: ignore[assignment,misc]
 
 
 _MAX_PATH_CHARS = 4_096
@@ -42,19 +48,130 @@ _WINDOWS_ABSOLUTE = re.compile(r"^[A-Za-z]:[\\/]")
 _MISSING_SDK_LINE = "DEPENDENCY_MISSING: install video-evidence-kit[mcp]\n"
 _CallableT = TypeVar("_CallableT", bound=Callable[..., object])
 
-
-if MCPServer is not None:
-    server = MCPServer(
-        "video-evidence",
-        description="Create and verify sealed video evidence packs.",
-        version=__version__,
-    )
-
-
-def _register(name: str) -> Callable[[_CallableT], _CallableT]:
-    if MCPServer is None:
-        return lambda function: function
-    return server.tool(name=name)
+_PATH_SCHEMA = {"type": "string", "minLength": 1, "maxLength": _MAX_PATH_CHARS}
+_TEXT_SCHEMA = {"type": "string", "minLength": 1, "maxLength": _MAX_TEXT_CHARS}
+_TIMESTAMPS_SCHEMA = {
+    "type": "array",
+    "items": {"type": "integer", "minimum": 0},
+    "minItems": 1,
+    "maxItems": MAX_FRAMES,
+    "uniqueItems": True,
+}
+_FRAME_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "path": _PATH_SCHEMA,
+        "timestamp_ms": {"type": "integer", "minimum": 0},
+    },
+    "required": ["path", "timestamp_ms"],
+    "additionalProperties": False,
+}
+_REQUESTED_INTERVAL_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "start_ms": {"type": "integer", "minimum": 0},
+        "end_ms": {"type": "integer", "minimum": 0},
+    },
+    "required": ["start_ms", "end_ms"],
+    "additionalProperties": False,
+}
+_TOOLS_SCHEMA = {
+    "type": "object",
+    "propertyNames": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": _MAX_TEXT_CHARS,
+    },
+    "additionalProperties": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": _MAX_TEXT_CHARS,
+    },
+    "maxProperties": _MAX_TOOL_ENTRIES,
+}
+_TOOL_INPUT_SCHEMAS: dict[str, dict[str, Any]] = {
+    "video_evidence_doctor": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": False,
+    },
+    "video_evidence_pack_local": {
+        "type": "object",
+        "properties": {
+            "video_path": _PATH_SCHEMA,
+            "output_dir": _PATH_SCHEMA,
+            "timestamps": _TIMESTAMPS_SCHEMA,
+        },
+        "required": ["video_path", "output_dir", "timestamps"],
+        "additionalProperties": False,
+    },
+    "video_evidence_import_frames": {
+        "type": "object",
+        "properties": {
+            "frames": {
+                "type": "array",
+                "items": _FRAME_SCHEMA,
+                "minItems": 1,
+                "maxItems": MAX_FRAMES,
+            },
+            "output_dir": _PATH_SCHEMA,
+            "pack_id": _TEXT_SCHEMA,
+            "source_locator": _TEXT_SCHEMA,
+            "created_at": {
+                "anyOf": [_TEXT_SCHEMA, {"type": "null"}],
+                "default": None,
+            },
+            "acquisition_method": {
+                **_TEXT_SCHEMA,
+                "default": "video-evidence import-frames",
+            },
+            "tools": {
+                "anyOf": [_TOOLS_SCHEMA, {"type": "null"}],
+                "default": None,
+            },
+            "requested_interval": {
+                "anyOf": [_REQUESTED_INTERVAL_SCHEMA, {"type": "null"}],
+                "default": None,
+            },
+        },
+        "required": ["frames", "output_dir", "pack_id", "source_locator"],
+        "additionalProperties": False,
+    },
+    "video_evidence_verify": {
+        "type": "object",
+        "properties": {"pack_root": _PATH_SCHEMA},
+        "required": ["pack_root"],
+        "additionalProperties": False,
+    },
+    "video_evidence_generate_handoff": {
+        "type": "object",
+        "properties": {
+            "pack_root": _PATH_SCHEMA,
+            "output_path": _PATH_SCHEMA,
+            "agent_name": {
+                "anyOf": [
+                    {"type": "string", "minLength": 1, "maxLength": 80},
+                    {"type": "null"},
+                ],
+                "default": None,
+            },
+        },
+        "required": ["pack_root", "output_path"],
+        "additionalProperties": False,
+    },
+    "video_evidence_pack_url": {
+        "type": "object",
+        "properties": {
+            "url": _TEXT_SCHEMA,
+            "output_dir": _PATH_SCHEMA,
+            "timestamps": _TIMESTAMPS_SCHEMA,
+            "keep_source": {"type": "boolean", "default": False},
+        },
+        "required": ["url", "output_dir", "timestamps"],
+        "additionalProperties": False,
+    },
+}
 
 
 def _success(tool: str, result: object) -> dict[str, object]:
@@ -76,6 +193,45 @@ def _failure(
             "message": classified.message,
         },
     }
+
+
+def _native_call_result(
+    envelope: dict[str, object],
+    *,
+    is_error: bool,
+) -> Any:
+    if CallToolResult is None or TextContent is None:
+        raise RuntimeError("MCP SDK is unavailable")
+    payload = json.dumps(
+        envelope,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return CallToolResult(
+        content=[TextContent(type="text", text=payload)],
+        structuredContent=envelope,
+        isError=is_error,
+    )
+
+
+def _native_failure(tool: str, code: str) -> Any:
+    if code == "NETWORK_DISABLED":
+        error = ValueError("NETWORK_DISABLED: network access is disabled")
+    elif code == "INVALID_INPUT":
+        error = CliInputError("invalid input")
+    else:
+        error = RuntimeError("internal error")
+    return _native_call_result(_failure(tool, error), is_error=True)
+
+
+def _apply_native_error_semantics(result: Any) -> Any:
+    if CallToolResult is None or not isinstance(result, CallToolResult):
+        return result
+    envelope = result.structured_content
+    if isinstance(envelope, dict) and envelope.get("ok") is False:
+        return _native_call_result(envelope, is_error=True)
+    return result
 
 
 def _invalid(message: str) -> None:
@@ -277,6 +433,246 @@ def _parse_requested_interval(
     ):
         _invalid("requested_interval values are invalid")
     return {"start_ms": start_ms, "end_ms": end_ms}
+
+
+def _raw_object(
+    value: object,
+    *,
+    allowed: set[str],
+    required: set[str],
+) -> dict[str, object]:
+    if type(value) is not dict:
+        _invalid("invalid input")
+    arguments = value
+    if any(type(key) is not str for key in arguments):
+        _invalid("invalid input")
+    keys = set(arguments)
+    if keys - allowed or required - keys:
+        _invalid("invalid input")
+    return arguments
+
+
+def _raw_text(value: object, label: str) -> str:
+    if type(value) is not str:
+        _invalid("invalid input")
+    return _bounded_text(value, label)
+
+
+def _raw_timestamps(value: object) -> tuple[int, ...]:
+    if type(value) is not list or any(type(item) is not int for item in value):
+        _invalid("invalid input")
+    return _validate_timestamps(value)
+
+
+def _raw_frames(value: object) -> tuple[int, ...]:
+    if type(value) is not list or not value or len(value) > MAX_FRAMES:
+        _invalid("invalid input")
+    timestamps: list[int] = []
+    for item in value:
+        frame = _raw_object(
+            item,
+            allowed={"path", "timestamp_ms"},
+            required={"path", "timestamp_ms"},
+        )
+        _raw_text(frame["path"], "frame path")
+        timestamp = frame["timestamp_ms"]
+        if type(timestamp) is not int:
+            _invalid("invalid input")
+        timestamps.append(timestamp)
+    return _raw_timestamps(timestamps)
+
+
+def _raw_tools(value: object) -> None:
+    if value is None:
+        return
+    if type(value) is not dict or any(
+        type(name) is not str or type(version) is not str
+        for name, version in value.items()
+    ):
+        _invalid("invalid input")
+    _parse_tools(value)
+
+
+def _raw_interval(value: object, timestamps: tuple[int, ...]) -> None:
+    if value is None:
+        return
+    interval = _raw_object(
+        value,
+        allowed={"start_ms", "end_ms"},
+        required={"start_ms", "end_ms"},
+    )
+    if type(interval["start_ms"]) is not int or type(interval["end_ms"]) is not int:
+        _invalid("invalid input")
+    _parse_requested_interval(interval, timestamps)
+
+
+def _validate_raw_doctor(value: object) -> None:
+    _raw_object(value, allowed=set(), required=set())
+
+
+def _validate_raw_pack_local(value: object) -> None:
+    arguments = _raw_object(
+        value,
+        allowed={"video_path", "output_dir", "timestamps"},
+        required={"video_path", "output_dir", "timestamps"},
+    )
+    _raw_text(arguments["video_path"], "video_path")
+    _raw_text(arguments["output_dir"], "output_dir")
+    _raw_timestamps(arguments["timestamps"])
+
+
+def _validate_raw_import_frames(value: object) -> None:
+    allowed = {
+        "frames",
+        "output_dir",
+        "pack_id",
+        "source_locator",
+        "created_at",
+        "acquisition_method",
+        "tools",
+        "requested_interval",
+    }
+    arguments = _raw_object(
+        value,
+        allowed=allowed,
+        required={"frames", "output_dir", "pack_id", "source_locator"},
+    )
+    timestamps = _raw_frames(arguments["frames"])
+    _raw_text(arguments["output_dir"], "output_dir")
+    _parse_pack_id(_raw_text(arguments["pack_id"], "pack_id"))
+    _parse_source_locator(
+        _raw_text(arguments["source_locator"], "source_locator")
+    )
+    if "created_at" in arguments:
+        created_at = arguments["created_at"]
+        if created_at is not None and type(created_at) is not str:
+            _invalid("invalid input")
+        _parse_created_at(created_at)
+    if "acquisition_method" in arguments:
+        _raw_text(arguments["acquisition_method"], "acquisition_method")
+    if "tools" in arguments:
+        _raw_tools(arguments["tools"])
+    if "requested_interval" in arguments:
+        _raw_interval(arguments["requested_interval"], timestamps)
+
+
+def _validate_raw_verify(value: object) -> None:
+    arguments = _raw_object(
+        value,
+        allowed={"pack_root"},
+        required={"pack_root"},
+    )
+    _raw_text(arguments["pack_root"], "pack_root")
+
+
+def _validate_raw_handoff(value: object) -> None:
+    arguments = _raw_object(
+        value,
+        allowed={"pack_root", "output_path", "agent_name"},
+        required={"pack_root", "output_path"},
+    )
+    _raw_text(arguments["pack_root"], "pack_root")
+    _raw_text(arguments["output_path"], "output_path")
+    if "agent_name" in arguments:
+        agent_name = arguments["agent_name"]
+        if agent_name is not None and type(agent_name) is not str:
+            _invalid("invalid input")
+        _parse_agent_name(agent_name)
+
+
+def _validate_raw_pack_url(value: object) -> None:
+    arguments = _raw_object(
+        value,
+        allowed={"url", "output_dir", "timestamps", "keep_source"},
+        required={"url", "output_dir", "timestamps"},
+    )
+    _raw_text(arguments["url"], "url")
+    _raw_text(arguments["output_dir"], "output_dir")
+    _raw_timestamps(arguments["timestamps"])
+    if "keep_source" in arguments and type(arguments["keep_source"]) is not bool:
+        _invalid("invalid input")
+
+
+_RAW_VALIDATORS: dict[str, Callable[[object], None]] = {
+    "video_evidence_doctor": _validate_raw_doctor,
+    "video_evidence_pack_local": _validate_raw_pack_local,
+    "video_evidence_import_frames": _validate_raw_import_frames,
+    "video_evidence_verify": _validate_raw_verify,
+    "video_evidence_generate_handoff": _validate_raw_handoff,
+    "video_evidence_pack_url": _validate_raw_pack_url,
+}
+
+
+if MCPServer is not None:
+
+    class SafeMCPServer(MCPServer):
+        """MCPServer with a strict, privacy-safe raw argument boundary."""
+
+        async def list_tools(self) -> list[Any]:
+            registered = await super().list_tools()
+            public_tools: list[Any] = []
+            for item in registered:
+                schema = _TOOL_INPUT_SCHEMAS.get(item.name)
+                if schema is None:
+                    public_tools.append(item)
+                    continue
+                assert Tool is not None
+                public_tools.append(
+                    Tool(
+                        name=item.name,
+                        title=item.title,
+                        description=item.description,
+                        inputSchema=copy.deepcopy(schema),
+                        execution=item.execution,
+                        outputSchema=item.output_schema,
+                        icons=item.icons,
+                        annotations=item.annotations,
+                        _meta=item.meta,
+                    )
+                )
+            return public_tools
+
+        async def call_tool(
+            self,
+            name: str,
+            arguments: object,
+            context: object | None = None,
+        ) -> Any:
+            if (
+                name == "video_evidence_pack_url"
+                and os.environ.get("VIDEO_EVIDENCE_ALLOW_NETWORK") != "1"
+            ):
+                return _native_failure(name, "NETWORK_DISABLED")
+
+            validator = _RAW_VALIDATORS.get(name)
+            if validator is None:
+                try:
+                    return await super().call_tool(name, arguments, context)
+                except Exception:
+                    raise RuntimeError("unknown tool") from None
+            try:
+                validator(arguments)
+            except Exception:
+                return _native_failure(name, "INVALID_INPUT")
+
+            try:
+                result = await super().call_tool(name, arguments, context)
+            except Exception:
+                return _native_failure(name, "INTERNAL_ERROR")
+            return _apply_native_error_semantics(result)
+
+
+    server = SafeMCPServer(
+        "video-evidence",
+        description="Create and verify sealed video evidence packs.",
+        version=__version__,
+    )
+
+
+def _register(name: str) -> Callable[[_CallableT], _CallableT]:
+    if MCPServer is None:
+        return lambda function: function
+    return server.tool(name=name)
 
 
 @_register("video_evidence_doctor")

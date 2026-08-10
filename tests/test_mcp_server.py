@@ -8,9 +8,11 @@ import subprocess
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
+from typing import Any
 
 import pytest
 from mcp.server import MCPServer
+from mcp.types import CallToolResult, TextContent
 
 from video_evidence import __version__
 from video_evidence.pack import FrameInput
@@ -49,6 +51,46 @@ def _assert_error(
     assert error["code"] == code
     assert isinstance(error["message"], str)
     return error
+
+
+def _sdk_call(
+    module: ModuleType,
+    name: str,
+    arguments: object,
+) -> CallToolResult:
+    result = asyncio.run(module.server.call_tool(name, arguments))
+    assert isinstance(result, CallToolResult)
+    return result
+
+
+def _assert_sdk_error(
+    result: CallToolResult,
+    tool: str,
+    code: str,
+) -> dict[str, str]:
+    assert result.is_error is True
+    envelope = result.structured_content
+    assert isinstance(envelope, dict)
+    error = _assert_error(envelope, tool, code)
+    assert len(result.content) == 1
+    content = result.content[0]
+    assert isinstance(content, TextContent)
+    assert json.loads(content.text) == envelope
+    return error
+
+
+def _assert_sdk_success(result: CallToolResult, tool: str) -> dict[str, object]:
+    assert result.is_error is False
+    envelope = result.structured_content
+    assert isinstance(envelope, dict)
+    assert envelope["ok"] is True
+    assert envelope["tool"] == tool
+    assert set(envelope) == {"ok", "tool", "result"}
+    assert len(result.content) == 1
+    content = result.content[0]
+    assert isinstance(content, TextContent)
+    assert json.loads(content.text) == envelope
+    return envelope
 
 
 def test_registers_exactly_six_tools_through_official_v2_sdk() -> None:
@@ -722,3 +764,428 @@ def test_generic_stdio_config_has_no_absolute_paths_and_network_defaults_off() -
     }
     assert "/Users/" not in raw
     assert "C:\\" not in raw
+
+
+@pytest.mark.parametrize(
+    ("tool", "arguments"),
+    [
+        (
+            "video_evidence_pack_local",
+            {"video_path": "video.mp4", "output_dir": "pack", "timestamps": [True]},
+        ),
+        (
+            "video_evidence_pack_local",
+            {"video_path": "video.mp4", "output_dir": "pack", "timestamps": ["1"]},
+        ),
+        (
+            "video_evidence_pack_local",
+            {
+                "video_path": "video.mp4",
+                "output_dir": "pack",
+                "timestamps": [1],
+                "private_token": "token-should-never-appear",
+            },
+        ),
+        (
+            "video_evidence_pack_local",
+            {"video_path": 123, "output_dir": "pack", "timestamps": [1]},
+        ),
+        (
+            "video_evidence_import_frames",
+            {
+                "frames": [
+                    {
+                        "path": "frame.png",
+                        "timestamp_ms": 1,
+                        "private_path": "/private/customer/frame.png",
+                    }
+                ],
+                "output_dir": "pack",
+                "pack_id": "pack-id",
+                "source_locator": "opaque",
+            },
+        ),
+        (
+            "video_evidence_import_frames",
+            {
+                "frames": [{"path": "frame.png", "timestamp_ms": 1}],
+                "output_dir": "pack",
+                "pack_id": "pack-id",
+                "source_locator": "opaque",
+                "requested_interval": {"start_ms": 0, "end_ms": "1"},
+            },
+        ),
+        (
+            "video_evidence_import_frames",
+            {
+                "frames": [{"path": "frame.png", "timestamp_ms": 1}],
+                "output_dir": "pack",
+                "pack_id": "pack-id",
+                "source_locator": "opaque",
+                "tools": {"ffmpeg": 7},
+            },
+        ),
+        (
+            "video_evidence_verify",
+            {"pack_root": "pack", "unexpected": "Bearer private-token"},
+        ),
+        ("video_evidence_doctor", {"unexpected": "/private/customer/path"}),
+    ],
+)
+def test_sdk_call_tool_rejects_raw_values_without_coercion_or_leak(
+    tool: str,
+    arguments: dict[str, Any],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = _module()
+    forbidden = lambda *_args, **_kwargs: pytest.fail("invalid raw input reached core")
+    monkeypatch.setattr(module, "core_doctor", forbidden)
+    monkeypatch.setattr(module, "core_pack_local", forbidden)
+    monkeypatch.setattr(module, "core_import_frames", forbidden)
+    monkeypatch.setattr(module, "core_verify_pack", forbidden)
+
+    result = _sdk_call(module, tool, arguments)
+
+    error = _assert_sdk_error(result, tool, "INVALID_INPUT")
+    serialized = json.dumps(result.structured_content, ensure_ascii=False)
+    assert error["message"] == "invalid input"
+    assert "token-should-never-appear" not in serialized
+    assert "private-token" not in serialized
+    assert "/private/customer" not in serialized
+    assert str(tmp_path) not in serialized
+
+
+def test_sdk_pack_url_gate_precedes_malformed_raw_argument_validation_and_echo(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = _module()
+    monkeypatch.setenv("VIDEO_EVIDENCE_ALLOW_NETWORK", "true")
+    monkeypatch.setattr(
+        module,
+        "core_pack_url",
+        lambda *_args, **_kwargs: pytest.fail("disabled network reached core"),
+    )
+    arguments = {
+        "unexpected": "Bearer private-token",
+        "output_dir": "/private/customer/pack",
+        "timestamps": [True],
+    }
+
+    result = _sdk_call(module, "video_evidence_pack_url", arguments)
+
+    error = _assert_sdk_error(
+        result, "video_evidence_pack_url", "NETWORK_DISABLED"
+    )
+    assert error["message"] == "network access is disabled"
+    serialized = json.dumps(result.structured_content, ensure_ascii=False)
+    assert "private-token" not in serialized
+    assert "/private/customer" not in serialized
+
+
+def test_sdk_pack_url_enabled_rejects_malformed_raw_arguments_without_echo(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = _module()
+    monkeypatch.setenv("VIDEO_EVIDENCE_ALLOW_NETWORK", "1")
+    monkeypatch.setattr(
+        module,
+        "core_pack_url",
+        lambda *_args, **_kwargs: pytest.fail("invalid URL arguments reached core"),
+    )
+    arguments = {
+        "url": "https://media.example/video?token=private-token",
+        "output_dir": "/private/customer/pack",
+        "timestamps": ["1"],
+        "unexpected": "private-argv",
+    }
+
+    result = _sdk_call(module, "video_evidence_pack_url", arguments)
+
+    error = _assert_sdk_error(result, "video_evidence_pack_url", "INVALID_INPUT")
+    assert error["message"] == "invalid input"
+    serialized = json.dumps(result.structured_content, ensure_ascii=False)
+    assert "media.example" not in serialized
+    assert "private-token" not in serialized
+    assert "/private/customer" not in serialized
+    assert "private-argv" not in serialized
+
+
+def test_sdk_unknown_tool_protocol_error_does_not_echo_raw_name_or_arguments() -> None:
+    module = _module()
+    private_name = "unknown-private-token-tool"
+    private_path = "/private/customer/input"
+
+    with pytest.raises(Exception) as raised:
+        asyncio.run(
+            module.server.call_tool(
+                private_name,
+                {"path": private_path, "authorization": "Bearer private-token"},
+            )
+        )
+
+    message = str(raised.value)
+    assert message == "unknown tool"
+    assert private_name not in message
+    assert private_path not in message
+    assert "private-token" not in message
+
+
+def test_sdk_list_tools_exposes_closed_exact_input_schemas() -> None:
+    module = _module()
+
+    schemas = {
+        tool.name: tool.input_schema
+        for tool in asyncio.run(module.server.list_tools())
+    }
+
+    assert set(schemas) == set(EXPECTED_TOOLS)
+    expected_top_level = {
+        "video_evidence_doctor": (set(), set()),
+        "video_evidence_pack_local": (
+            {"video_path", "output_dir", "timestamps"},
+            {"video_path", "output_dir", "timestamps"},
+        ),
+        "video_evidence_import_frames": (
+            {
+                "frames",
+                "output_dir",
+                "pack_id",
+                "source_locator",
+                "created_at",
+                "acquisition_method",
+                "tools",
+                "requested_interval",
+            },
+            {"frames", "output_dir", "pack_id", "source_locator"},
+        ),
+        "video_evidence_verify": ({"pack_root"}, {"pack_root"}),
+        "video_evidence_generate_handoff": (
+            {"pack_root", "output_path", "agent_name"},
+            {"pack_root", "output_path"},
+        ),
+        "video_evidence_pack_url": (
+            {"url", "output_dir", "timestamps", "keep_source"},
+            {"url", "output_dir", "timestamps"},
+        ),
+    }
+    for name, (properties, required) in expected_top_level.items():
+        schema = schemas[name]
+        assert schema["type"] == "object"
+        assert schema["additionalProperties"] is False
+        assert set(schema["properties"]) == properties
+        assert set(schema["required"]) == required
+
+    for name in ("video_evidence_pack_local", "video_evidence_pack_url"):
+        timestamp_schema = schemas[name]["properties"]["timestamps"]
+        assert timestamp_schema["type"] == "array"
+        assert timestamp_schema["items"] == {"type": "integer", "minimum": 0}
+        assert timestamp_schema["minItems"] == 1
+        assert timestamp_schema["maxItems"] == 999
+
+    frames_schema = schemas["video_evidence_import_frames"]["properties"]["frames"]
+    assert frames_schema["type"] == "array"
+    assert frames_schema["minItems"] == 1
+    assert frames_schema["maxItems"] == 999
+    frame_item = frames_schema["items"]
+    assert frame_item["type"] == "object"
+    assert frame_item["additionalProperties"] is False
+    assert set(frame_item["properties"]) == {"path", "timestamp_ms"}
+    assert set(frame_item["required"]) == {"path", "timestamp_ms"}
+    assert frame_item["properties"]["timestamp_ms"] == {
+        "type": "integer",
+        "minimum": 0,
+    }
+
+    interval_schema = schemas["video_evidence_import_frames"]["properties"][
+        "requested_interval"
+    ]["anyOf"][0]
+    assert interval_schema["type"] == "object"
+    assert interval_schema["additionalProperties"] is False
+    assert set(interval_schema["properties"]) == {"start_ms", "end_ms"}
+    assert set(interval_schema["required"]) == {"start_ms", "end_ms"}
+
+    tools_schema = schemas["video_evidence_import_frames"]["properties"]["tools"][
+        "anyOf"
+    ][0]
+    assert tools_schema["type"] == "object"
+    assert tools_schema["additionalProperties"]["type"] == "string"
+    assert tools_schema["maxProperties"] == 128
+
+
+def test_sdk_domain_failures_set_native_error_semantics_for_all_six_tools(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = _module()
+    monkeypatch.setenv("VIDEO_EVIDENCE_ALLOW_NETWORK", "1")
+    monkeypatch.setattr(
+        module,
+        "core_doctor",
+        lambda: (_ for _ in ()).throw(RuntimeError("private doctor error")),
+    )
+    monkeypatch.setattr(
+        module,
+        "core_pack_local",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            ValueError("OUTPUT_EXISTS: private local output")
+        ),
+    )
+    monkeypatch.setattr(
+        module,
+        "core_import_frames",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            ValueError("OUTPUT_EXISTS: private import output")
+        ),
+    )
+    monkeypatch.setattr(
+        module,
+        "core_verify_pack",
+        lambda _path: SimpleNamespace(
+            ok=False,
+            errors=("/private/customer/error",),
+            frame_count=0,
+            manifest_sha256=None,
+        ),
+    )
+    monkeypatch.setattr(
+        module,
+        "core_generate_handoff",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            ValueError("VERIFICATION_FAILED: private handoff failure")
+        ),
+    )
+    monkeypatch.setattr(
+        module,
+        "core_pack_url",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            ValueError("ACQUISITION_FAILED: private URL failure")
+        ),
+    )
+    frame_path = os.fspath(tmp_path / "frame.png")
+    cases = [
+        ("video_evidence_doctor", {}, "INTERNAL_ERROR"),
+        (
+            "video_evidence_pack_local",
+            {
+                "video_path": os.fspath(tmp_path / "video.mp4"),
+                "output_dir": os.fspath(tmp_path / "local-pack"),
+                "timestamps": [1],
+            },
+            "OUTPUT_EXISTS",
+        ),
+        (
+            "video_evidence_import_frames",
+            {
+                "frames": [{"path": frame_path, "timestamp_ms": 1}],
+                "output_dir": os.fspath(tmp_path / "import-pack"),
+                "pack_id": "pack-id",
+                "source_locator": "opaque",
+                "created_at": "2026-08-11T00:00:00Z",
+            },
+            "OUTPUT_EXISTS",
+        ),
+        (
+            "video_evidence_verify",
+            {"pack_root": os.fspath(tmp_path / "verify-pack")},
+            "VERIFICATION_FAILED",
+        ),
+        (
+            "video_evidence_generate_handoff",
+            {
+                "pack_root": os.fspath(tmp_path / "handoff-pack"),
+                "output_path": os.fspath(tmp_path / "handoff.md"),
+            },
+            "VERIFICATION_FAILED",
+        ),
+        (
+            "video_evidence_pack_url",
+            {
+                "url": "https://media.example/video",
+                "output_dir": os.fspath(tmp_path / "url-pack"),
+                "timestamps": [1],
+            },
+            "ACQUISITION_FAILED",
+        ),
+    ]
+
+    for tool, arguments, code in cases:
+        result = _sdk_call(module, tool, arguments)
+        _assert_sdk_error(result, tool, code)
+
+
+def test_sdk_successes_keep_native_nonerror_semantics_for_all_six_tools(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = _module()
+    monkeypatch.setenv("VIDEO_EVIDENCE_ALLOW_NETWORK", "1")
+    monkeypatch.setattr(module, "core_doctor", lambda: {"python": {"available": True}})
+    monkeypatch.setattr(module, "core_pack_local", lambda _v, output, _t: output)
+    monkeypatch.setattr(module, "core_import_frames", lambda _f, output, _m: output)
+    monkeypatch.setattr(
+        module,
+        "core_verify_pack",
+        lambda _path: SimpleNamespace(
+            ok=True,
+            errors=(),
+            frame_count=1,
+            manifest_sha256="a" * 64,
+        ),
+    )
+    monkeypatch.setattr(
+        module,
+        "core_generate_handoff",
+        lambda _pack, output, _agent: output,
+    )
+    monkeypatch.setattr(
+        module,
+        "core_pack_url",
+        lambda _url, output, _timestamps, **_kwargs: output,
+    )
+    cases = [
+        ("video_evidence_doctor", {}),
+        (
+            "video_evidence_pack_local",
+            {
+                "video_path": os.fspath(tmp_path / "video.mp4"),
+                "output_dir": os.fspath(tmp_path / "local-pack"),
+                "timestamps": [1],
+            },
+        ),
+        (
+            "video_evidence_import_frames",
+            {
+                "frames": [
+                    {"path": os.fspath(tmp_path / "frame.png"), "timestamp_ms": 1}
+                ],
+                "output_dir": os.fspath(tmp_path / "import-pack"),
+                "pack_id": "pack-id",
+                "source_locator": "opaque",
+                "created_at": "2026-08-11T00:00:00Z",
+            },
+        ),
+        (
+            "video_evidence_verify",
+            {"pack_root": os.fspath(tmp_path / "verify-pack")},
+        ),
+        (
+            "video_evidence_generate_handoff",
+            {
+                "pack_root": os.fspath(tmp_path / "handoff-pack"),
+                "output_path": os.fspath(tmp_path / "handoff.md"),
+            },
+        ),
+        (
+            "video_evidence_pack_url",
+            {
+                "url": "https://media.example/video",
+                "output_dir": os.fspath(tmp_path / "url-pack"),
+                "timestamps": [1],
+            },
+        ),
+    ]
+
+    for tool, arguments in cases:
+        result = _sdk_call(module, tool, arguments)
+        _assert_sdk_success(result, tool)
