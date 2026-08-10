@@ -202,6 +202,20 @@ def test_build_manifest_accepts_absolute_input_paths_but_serializes_relatives(
     assert str(tmp_path) not in serialized
 
 
+def test_build_manifest_rejects_bare_png_filename(tmp_path: Path) -> None:
+    pack_root = tmp_path / "pack"
+    _write_png(pack_root / "frames" / ".png", 1, 1)
+
+    with pytest.raises(ValueError, match="safe direct child"):
+        build_manifest(
+            pack_root,
+            _metadata(),
+            [{"path": "frames/.png", "timestamp_ms": 1_000}],
+        )
+
+    assert not (pack_root / "manifest.json").exists()
+
+
 def test_build_manifest_never_serializes_unrecognized_metadata_paths(
     tmp_path: Path,
 ) -> None:
@@ -375,6 +389,18 @@ def test_verify_pack_rejects_unsafe_frame_paths(
     _assert_error(verify_pack(pack_root), "FRAME_FILE")
 
 
+def test_verify_pack_rejects_bare_png_filename(tmp_path: Path) -> None:
+    pack_root, _ = _make_pack(tmp_path)
+    (pack_root / "frames" / "first.png").replace(pack_root / "frames" / ".png")
+
+    def mutate(manifest: dict[str, object]) -> None:
+        manifest["frames"][0]["file"] = "frames/.png"
+
+    _mutate_manifest(pack_root, mutate)
+
+    _assert_error(verify_pack(pack_root), "FRAME_FILE")
+
+
 @pytest.mark.parametrize("dangling", [False, True])
 def test_verify_pack_rejects_every_symlink(tmp_path: Path, dangling: bool) -> None:
     pack_root, _ = _make_pack(tmp_path)
@@ -385,6 +411,23 @@ def test_verify_pack_rejects_every_symlink(tmp_path: Path, dangling: bool) -> No
     os.symlink(target, link)
 
     _assert_error(verify_pack(pack_root), "SYMLINK")
+
+
+@pytest.mark.parametrize("dangling", [False, True])
+def test_verify_pack_rejects_pack_root_symlink(
+    tmp_path: Path, dangling: bool
+) -> None:
+    target = tmp_path / "missing-pack"
+    if not dangling:
+        target, _ = _make_pack(tmp_path / "target")
+    linked_root = tmp_path / "linked-pack"
+    os.symlink(target, linked_root, target_is_directory=True)
+
+    report = verify_pack(linked_root)
+
+    _assert_error(report, "PACK_ROOT_SYMLINK")
+    assert report.frame_count == 0
+    assert report.manifest_sha256 is None
 
 
 def test_verify_pack_rejects_missing_declared_frame(tmp_path: Path) -> None:
@@ -597,5 +640,6 @@ def test_manifest_schema_reflects_exact_v1_object_contract() -> None:
     assert re.fullmatch(frame_pattern, "frames/F001.png")
     assert not re.fullmatch(frame_pattern, "/tmp/F001.png")
     assert not re.fullmatch(frame_pattern, "frames/../F001.png")
+    assert not re.fullmatch(frame_pattern, "frames/.png")
     assert re.fullmatch(transcript_pattern, "transcript/captions.txt")
     assert not re.fullmatch(transcript_pattern, "transcript/../captions.txt")

@@ -148,7 +148,9 @@ def _safe_evidence_path(value: object, category: str) -> PurePosixPath | None:
         return None
     if any(part == ".." for part in path.parts):
         return None
-    if category == "frames" and not path.name.endswith(".png"):
+    if category == "frames" and (
+        path.name == ".png" or not path.name.endswith(".png")
+    ):
         return None
     return path
 
@@ -733,6 +735,9 @@ def verify_pack(pack_root: Path) -> VerificationReport:
     frame_count = 0
 
     try:
+        if root.is_symlink():
+            _error(errors, "PACK_ROOT_SYMLINK", "pack root must not be a symlink")
+            return VerificationReport(False, tuple(errors), 0, None)
         if not root.exists() or not root.is_dir():
             _error(errors, "PACK_ROOT", "pack root is missing or is not a directory")
             return VerificationReport(False, tuple(errors), 0, None)
