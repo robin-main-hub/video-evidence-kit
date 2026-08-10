@@ -375,28 +375,23 @@ def test_build_manifest_tool_strings_follow_trimmed_control_free_policy(
 def test_build_manifest_is_deterministic_and_writes_canonical_utf8_json(
     tmp_path: Path,
 ) -> None:
-    pack_root, manifest = _make_pack(tmp_path)
-    first_bytes = (pack_root / "manifest.json").read_bytes()
-    (pack_root / "manifest.json").unlink()
-
-    rebuilt = build_manifest(
-        pack_root,
-        _metadata(),
-        [
-            {"path": "frames/first.png", "timestamp_ms": 1_000},
-            {"path": "frames/second.png", "timestamp_ms": 2_500},
-        ],
-    )
+    first_root, first_manifest = _make_pack(tmp_path / "first")
+    second_root, second_manifest = _make_pack(tmp_path / "second")
+    first_bytes = (first_root / "manifest.json").read_bytes()
+    second_bytes = (second_root / "manifest.json").read_bytes()
     expected = (
         json.dumps(
-            manifest, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False
+            first_manifest,
+            ensure_ascii=False,
+            sort_keys=True,
+            indent=2,
+            allow_nan=False,
         )
         + "\n"
     ).encode("utf-8")
 
-    assert rebuilt == manifest
-    assert first_bytes == expected
-    assert (pack_root / "manifest.json").read_bytes() == expected
+    assert first_manifest == second_manifest
+    assert first_bytes == second_bytes == expected
     assert first_bytes.endswith(b"\n") and not first_bytes.endswith(b"\n\n")
 
 
@@ -438,6 +433,53 @@ def test_build_manifest_rejects_every_existing_manifest_node_without_blocking(
     assert not list(pack_root.glob(".manifest.json.*.tmp"))
 
 
+def test_build_manifest_publish_race_never_overwrites_destination(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pack_root = _make_unsealed_pack(tmp_path)
+    manifest_path = pack_root / "manifest.json"
+    external = tmp_path / "racing-target"
+    sentinel = b"racing destination must survive\n"
+    external.write_bytes(sentinel)
+    external_identity = (external.stat().st_dev, external.stat().st_ino)
+    real_link = os.link
+    real_replace = os.replace
+    raced_operation: str | None = None
+
+    def install_racing_destination() -> None:
+        if not manifest_path.exists():
+            real_link(external, manifest_path)
+
+    def racing_link(source: object, destination: object, **kwargs: object) -> None:
+        nonlocal raced_operation
+        raced_operation = "link"
+        install_racing_destination()
+        real_link(source, destination, **kwargs)
+
+    def racing_replace(source: object, destination: object, **kwargs: object) -> None:
+        nonlocal raced_operation
+        raced_operation = "replace"
+        install_racing_destination()
+        real_replace(source, destination, **kwargs)
+
+    monkeypatch.setattr(os, "link", racing_link)
+    monkeypatch.setattr(os, "replace", racing_replace)
+
+    with pytest.raises(ValueError, match="manifest.json already exists"):
+        build_manifest(
+            pack_root,
+            _metadata(),
+            [{"path": "frames/only.png", "timestamp_ms": 1_000}],
+        )
+
+    assert raced_operation == "link"
+    assert manifest_path.read_bytes() == sentinel
+    assert external.read_bytes() == sentinel
+    assert (manifest_path.stat().st_dev, manifest_path.stat().st_ino) == external_identity
+    assert (external.stat().st_dev, external.stat().st_ino) == external_identity
+    assert not list(pack_root.glob(".manifest.json.*.tmp"))
+
+
 @pytest.mark.parametrize("dangling", [False, True])
 def test_build_manifest_rejects_pack_root_symlink(
     tmp_path: Path, dangling: bool
@@ -459,16 +501,16 @@ def test_build_manifest_rejects_pack_root_symlink(
     assert not (target / "manifest.json").exists()
 
 
-def test_build_manifest_uses_short_write_loop_fsync_replace_and_private_mode(
+def test_build_manifest_uses_short_write_loop_fsync_link_and_private_mode(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     pack_root = _make_unsealed_pack(tmp_path)
     real_write = os.write
     real_fsync = os.fsync
-    real_replace = os.replace
+    real_link = os.link
     write_calls: list[int] = []
     fsync_calls: list[int] = []
-    replace_calls: list[tuple[object, object]] = []
+    link_calls: list[tuple[object, object]] = []
 
     def short_write(file_descriptor: int, data: object) -> int:
         write_calls.append(len(data))
@@ -478,13 +520,13 @@ def test_build_manifest_uses_short_write_loop_fsync_replace_and_private_mode(
         fsync_calls.append(file_descriptor)
         real_fsync(file_descriptor)
 
-    def tracked_replace(source: object, destination: object, **kwargs: object) -> None:
-        replace_calls.append((source, destination))
-        real_replace(source, destination, **kwargs)
+    def tracked_link(source: object, destination: object, **kwargs: object) -> None:
+        link_calls.append((source, destination))
+        real_link(source, destination, **kwargs)
 
     monkeypatch.setattr(os, "write", short_write)
     monkeypatch.setattr(os, "fsync", tracked_fsync)
-    monkeypatch.setattr(os, "replace", tracked_replace)
+    monkeypatch.setattr(os, "link", tracked_link)
 
     build_manifest(
         pack_root,
@@ -494,23 +536,23 @@ def test_build_manifest_uses_short_write_loop_fsync_replace_and_private_mode(
 
     manifest_path = pack_root / "manifest.json"
     assert len(write_calls) > 1
-    assert len(fsync_calls) >= 2
-    assert replace_calls
+    assert len(fsync_calls) >= 3
+    assert link_calls
     assert stat.S_IMODE(manifest_path.stat().st_mode) == 0o600
     assert not list(pack_root.glob(".manifest.json.*.tmp"))
 
 
-def test_build_manifest_cleans_temporary_file_when_atomic_replace_fails(
+def test_build_manifest_cleans_temporary_file_when_atomic_link_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     pack_root = _make_unsealed_pack(tmp_path)
 
-    def fail_replace(*args: object, **kwargs: object) -> None:
-        raise OSError("synthetic replace failure")
+    def fail_link(*args: object, **kwargs: object) -> None:
+        raise OSError("synthetic link failure")
 
-    monkeypatch.setattr(os, "replace", fail_replace)
+    monkeypatch.setattr(os, "link", fail_link)
 
-    with pytest.raises(OSError, match="synthetic replace failure"):
+    with pytest.raises(OSError, match="synthetic link failure"):
         build_manifest(
             pack_root,
             _metadata(),
@@ -754,7 +796,31 @@ def test_verify_pack_detects_tree_mutation_during_inventory(
     report = verify_pack(pack_root)
 
     assert mutated
-    _assert_error(report, "TREE_MUTATION")
+    _assert_error(report, "TREE_MUTATED")
+
+
+def test_verify_pack_detects_tree_mutation_after_initial_inventory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pack_root, _ = _make_pack(tmp_path)
+    real_read_declared_snapshot = manifest_module._read_declared_snapshot
+    mutated = False
+
+    def insert_late_frame(*args: object, **kwargs: object) -> object:
+        nonlocal mutated
+        if not mutated:
+            _write_png(pack_root / "frames" / "late.png", 1, 1, channel=41)
+            mutated = True
+        return real_read_declared_snapshot(*args, **kwargs)
+
+    monkeypatch.setattr(
+        manifest_module, "_read_declared_snapshot", insert_late_frame
+    )
+
+    report = verify_pack(pack_root)
+
+    assert mutated
+    _assert_error(report, "TREE_MUTATED")
 
 
 def test_verify_pack_detects_same_size_frame_content_tampering(tmp_path: Path) -> None:

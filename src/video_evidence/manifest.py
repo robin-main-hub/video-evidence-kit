@@ -342,23 +342,32 @@ def _write_new_manifest(pack_root: Path, payload: bytes) -> tuple[int, int]:
                 raise OSError("manifest temporary write made no progress")
             view = view[written:]
         os.fsync(temporary_fd)
+        temporary = os.fstat(temporary_fd)
+        temporary_identity = (temporary.st_dev, temporary.st_ino)
+        try:
+            os.link(
+                temporary_name,
+                "manifest.json",
+                src_dir_fd=root_fd,
+                dst_dir_fd=root_fd,
+                follow_symlinks=False,
+            )
+        except FileExistsError as exc:
+            raise ValueError("manifest.json already exists") from exc
+
+        created_identity = temporary_identity
+        created = os.stat("manifest.json", dir_fd=root_fd, follow_symlinks=False)
+        if (
+            not stat.S_ISREG(created.st_mode)
+            or (created.st_dev, created.st_ino) != temporary_identity
+        ):
+            raise OSError("atomic manifest destination identity does not match temporary")
+        os.fsync(root_fd)
+        os.unlink(temporary_name, dir_fd=root_fd)
+        temporary_name = None
+        os.fsync(root_fd)
         os.close(temporary_fd)
         temporary_fd = None
-
-        if _entry_exists(root_fd, "manifest.json"):
-            raise ValueError("manifest.json already exists")
-        os.replace(
-            temporary_name,
-            "manifest.json",
-            src_dir_fd=root_fd,
-            dst_dir_fd=root_fd,
-        )
-        temporary_name = None
-        created = os.stat("manifest.json", dir_fd=root_fd, follow_symlinks=False)
-        if not stat.S_ISREG(created.st_mode):
-            raise OSError("atomic manifest destination is not a regular file")
-        created_identity = (created.st_dev, created.st_ino)
-        os.fsync(root_fd)
         completed = True
         return created_identity
     finally:
@@ -719,9 +728,15 @@ def _exact_object(
 
 def _scan_tree(
     root_fd: int, errors: list[str]
-) -> tuple[set[str], set[str], bool]:
+) -> tuple[
+    set[str],
+    set[str],
+    dict[str, tuple[int, int, int, int, int]],
+    bool,
+]:
     files: set[str] = set()
     directories: set[str] = set()
+    signatures = {".": _stat_identity(os.fstat(root_fd))}
     entry_count = 0
     complete = True
 
@@ -774,6 +789,7 @@ def _scan_tree(
                     _error(errors, "SYMLINK", f"symlink is forbidden: {label}")
                 elif stat.S_ISDIR(before.st_mode):
                     directories.add(label)
+                    signatures[label] = _stat_identity(before)
                     flags = (
                         os.O_RDONLY
                         | getattr(os, "O_DIRECTORY", 0)
@@ -784,7 +800,7 @@ def _scan_tree(
                         if _stat_identity(os.fstat(child_fd)) != _stat_identity(before):
                             _error(
                                 errors,
-                                "TREE_MUTATION",
+                                "TREE_MUTATED",
                                 f"directory changed while opening: {label}",
                             )
                             complete = False
@@ -798,12 +814,13 @@ def _scan_tree(
                     if _stat_identity(after) != _stat_identity(before):
                         _error(
                             errors,
-                            "TREE_MUTATION",
+                            "TREE_MUTATED",
                             f"directory changed during inventory: {label}",
                         )
                         complete = False
                 elif stat.S_ISREG(before.st_mode):
                     files.add(label)
+                    signatures[label] = _stat_identity(before)
                 else:
                     _error(errors, "UNSUPPORTED_ENTRY", f"not a regular file: {label}")
             except OSError as exc:
@@ -813,11 +830,11 @@ def _scan_tree(
         after_directory = os.fstat(directory_fd)
         if _stat_identity(after_directory) != _stat_identity(before_directory):
             label = "." if relative_directory is None else relative_directory.as_posix()
-            _error(errors, "TREE_MUTATION", f"directory changed during inventory: {label}")
+            _error(errors, "TREE_MUTATED", f"directory changed during inventory: {label}")
             complete = False
 
     visit(root_fd, None, 0)
-    return files, directories, complete
+    return files, directories, signatures, complete
 
 
 def _parse_manifest(
@@ -1221,7 +1238,9 @@ def verify_pack(pack_root: Path) -> VerificationReport:
             return VerificationReport(False, tuple(errors), 0, None)
 
         root_identity = _stat_identity(os.fstat(root_fd))
-        files, directories, tree_complete = _scan_tree(root_fd, errors)
+        files, directories, tree_signatures, tree_complete = _scan_tree(
+            root_fd, errors
+        )
         if not tree_complete:
             return VerificationReport(False, tuple(errors), 0, None)
 
@@ -1239,6 +1258,25 @@ def verify_pack(pack_root: Path) -> VerificationReport:
                 manifest, root_fd, errors
             )
 
+        (
+            final_files,
+            final_directories,
+            final_tree_signatures,
+            final_tree_complete,
+        ) = _scan_tree(root_fd, errors)
+        if final_tree_signatures != tree_signatures:
+            _error(
+                errors,
+                "TREE_MUTATED",
+                "evidence tree changed after initial inventory",
+            )
+        if not final_tree_complete:
+            return VerificationReport(
+                False, tuple(errors), frame_count, manifest_digest
+            )
+        files = final_files
+        directories = final_directories
+
         for extra_file in sorted(files - declared_files):
             _error(errors, "UNDECLARED_FILE", f"undeclared regular file: {extra_file}")
         for extra_directory in sorted(directories - allowed_directories):
@@ -1248,7 +1286,7 @@ def verify_pack(pack_root: Path) -> VerificationReport:
                 f"undeclared directory: {extra_directory}",
             )
         if _stat_identity(os.fstat(root_fd)) != root_identity:
-            _error(errors, "TREE_MUTATION", "pack root changed during verification")
+            _error(errors, "TREE_MUTATED", "pack root changed during verification")
     except Exception as exc:  # Verification is deliberately fail-closed and non-throwing.
         _error(errors, "VERIFICATION_INTERNAL", f"verification could not complete: {exc}")
     finally:
