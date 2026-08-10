@@ -7,7 +7,9 @@ description: Use when video review, frame extraction, visual evidence collection
 
 ## Overview
 
-Create a sealed frame pack before asking another agent to analyze video. Treat the `video-evidence` CLI and its manifest verifier as the canonical authority; treat the Skill as guidance and MCP as optional convenience only.
+Create a sealed pack before analysis. The `video-evidence` CLI and verifier are the canonical authority; this Skill is guidance and MCP is optional.
+
+On `command not found`, use the checkout's `.venv/bin/video-evidence`; otherwise install per README and rerun `doctor`. If unavailable, stop. Do not create an ad-hoc pack or manifest.
 
 ## Workflow
 
@@ -18,11 +20,11 @@ Create a sealed frame pack before asking another agent to analyze video. Treat t
    - Authorized URL: run `video-evidence pack-url` with explicit timestamps and `--allow-network`. Network access is off by default.
 3. Run `video-evidence verify <PACK_DIR>` after creation and immediately before use. Stop unless it succeeds.
 4. Run `video-evidence handoff <PACK_DIR> --output <HANDOFF.md>` only for a verified pack.
-5. Give the sealed pack and generated handoff to the analysis agent. Keep the pack unchanged; rebuild it if inputs change.
+5. Give the verified pack and handoff to the agent. Never modify it; rebuild changed inputs.
 
 ## Evidence Rules
 
-- Fail closed. Stop and report the typed error when acquisition, verification, or handoff fails; do not hand-edit a manifest to force success.
+- Fail closed on any error; never hand-edit a manifest to force success.
 - Do not invent evidence, metadata, timestamps, URLs, tool output, or missing context.
 - Label every downstream claim as `observed`, `inferred`, or `unknown`. Never turn an inference into an observation.
 - Do not commit source video, downloaded media, frames, evidence packs, or generated handoffs. Store them outside the repository.
@@ -30,11 +32,11 @@ Create a sealed frame pack before asking another agent to analyze video. Treat t
 
 ## Audit
 
-Capture `--json` receipts outside the pack. Record the pack ID, manifest SHA-256, frame count, verification outcome, and handoff path. Audit each downstream claim against a referenced frame timestamp.
+Keep `--json` receipts outside the pack. Record pack ID, manifest SHA-256, frame count, verification result, and handoff path. Audit claims against frame timestamps.
 
 ## Optional MCP
 
-Prefer the CLI for reproducible work. If the MCP adapter is already configured, use fully qualified tools such as `video-evidence:video_evidence_doctor`, `video-evidence:video_evidence_import_frames`, `video-evidence:video_evidence_pack_local`, `video-evidence:video_evidence_verify`, and `video-evidence:video_evidence_generate_handoff`. URL acquisition uses `video-evidence:video_evidence_pack_url` only when the server environment contains exactly `VIDEO_EVIDENCE_ALLOW_NETWORK=1`. Verify the resulting pack with the canonical CLI.
+Use MCP only when already configured. Call fully qualified tools such as `video-evidence:video_evidence_verify` and `video-evidence:video_evidence_generate_handoff`. URL acquisition uses `video-evidence:video_evidence_pack_url` only when the environment contains exactly `VIDEO_EVIDENCE_ALLOW_NETWORK=1`. Verify with the canonical CLI.
 
 ## Quick Reference
 

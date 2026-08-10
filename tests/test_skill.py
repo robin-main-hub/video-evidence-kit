@@ -99,6 +99,14 @@ def test_skill_declares_cli_authority_and_fail_closed_evidence_rules() -> None:
     assert "## Audit" in text
 
 
+def test_skill_handles_missing_cli_without_recreating_the_format() -> None:
+    lowered = _skill_text().casefold()
+
+    assert "command not found" in lowered
+    assert ".venv/bin/video-evidence" in lowered
+    assert "do not create an ad-hoc pack" in lowered
+
+
 def test_skill_includes_one_placeholder_example_without_private_paths() -> None:
     text = _skill_text()
 
