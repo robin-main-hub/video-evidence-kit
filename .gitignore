@@ -41,12 +41,72 @@ packs/
 *.flac
 *.aac
 
-# Credentials and browser state
+# Environment and secret material
+.env
+.env.*
+!.env.example
+!.env.*.example
+.envrc
+
+# Credential and authentication-state JSON
+auth.json
+*-auth.json
+*_auth.json
+auth-state.json
+auth_state.json
+*-auth-state.json
+*_auth_state.json
+credential.json
+credentials.json
+*-credential.json
+*_credential.json
+*-credentials.json
+*_credentials.json
+token.json
+tokens.json
+*-token.json
+*_token.json
+*-tokens.json
+*_tokens.json
+oauth.json
+oauth-token.json
+oauth_token.json
+client-secret*.json
+client_secret*.json
+service-account*.json
+service_account*.json
+storage-state*.json
+storage_state*.json
+secret.json
+secrets.json
+
+# Cookies and browser state
 cookies/
 cookies.txt
 *cookies*.txt
 *.cookies
 *.cookies.txt
+.auth/
+.browser-profile/
+.browser-profiles/
+browser-profile/
+browser-profiles/
+browser_profile/
+browser_profiles/
+.browser-state/
+browser-state/
+browser_state/
+auth-state/
+auth_state/
+browser-data/
+chrome-profile/
+chromium-profile/
+firefox-profile/
+user-data/
+.playwright/
+playwright/.auth/
+*.har
+*.har.gz
 
 # Local audit outputs
 audit/
