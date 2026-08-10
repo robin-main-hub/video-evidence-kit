@@ -96,7 +96,7 @@ video-evidence import-frames \
 - `--created-at`: 재현 가능한 봉인이 필요할 때 timezone이 포함된 RFC3339 시각을 명시합니다.
 - `--interval-start`, `--interval-end`: 요청 구간이 프레임 처음·끝과 다를 때 따로 기록합니다.
 
-입력 PNG 바이트는 그대로 복사됩니다. 목적지 파일명은 `F001-00-00-10-000.png`처럼 결정적으로 만들어집니다.
+입력 PNG 바이트는 그대로 복사됩니다. 목적지 파일명은 밀리초를 12자리로 고정한 `F001-000000010000.png`처럼 결정적으로 만들어집니다.
 
 ### 2. 로컬 영상에서 추출
 
@@ -185,8 +185,8 @@ handoff는 팩을 전후 두 번 검증하고, 팩 바깥의 새 파일로만 �
 <pack>/
 ├── manifest.json
 └── frames/
-    ├── F001-00-00-10-000.png
-    └── F002-00-00-20-000.png
+    ├── F001-000000010000.png
+    └── F002-000000020000.png
 ```
 
 manifest의 정확한 top-level 필드:
@@ -215,6 +215,16 @@ manifest는 UTF-8, key 정렬, 2칸 들여쓰기, 마지막 newline이 있는 ca
 5. 영상·프레임·팩·retained source를 Git 밖에 둡니다.
 
 Skill은 새 구현이나 별도 정본이 아닙니다. 같은 CLI를 올바르게 호출하도록 돕는 운영 지침입니다.
+
+개인 Codex Skill로 설치하려면 기존 설치를 덮어쓰지 않는지 먼저 확인한 뒤 복사하십시오.
+
+```bash
+test ! -e ~/.codex/skills/video-evidence
+mkdir -p ~/.codex/skills
+cp -R skills/video-evidence ~/.codex/skills/video-evidence
+```
+
+새 Codex 작업에서 `$video-evidence`로 호출합니다.
 
 ## 선택형 MCP v2 어댑터
 

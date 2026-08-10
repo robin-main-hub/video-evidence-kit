@@ -118,8 +118,8 @@ The runtime authority is [`docs/schemas/manifest-v1.schema.json`](docs/schemas/m
 <pack>/
 ├── manifest.json
 └── frames/
-    ├── F001-00-00-10-000.png
-    └── F002-00-00-20-000.png
+    ├── F001-000000010000.png
+    └── F002-000000020000.png
 ```
 
 The exact manifest keys are:
@@ -137,6 +137,16 @@ The exact manifest keys are:
 ## Codex Skill
 
 The repository includes the `video-evidence` Skill under `skills/video-evidence/`. It teaches an agent to run the CLI-first workflow: diagnose dependencies, choose the correct acquisition path, verify the finished pack, generate a handoff, and keep media outside Git. The Skill is operational guidance, not a second implementation.
+
+Install it as a personal Codex Skill without overwriting an existing copy:
+
+```bash
+test ! -e ~/.codex/skills/video-evidence
+mkdir -p ~/.codex/skills
+cp -R skills/video-evidence ~/.codex/skills/video-evidence
+```
+
+Invoke `$video-evidence` in a new Codex task.
 
 ## MCP v2 adapter
 

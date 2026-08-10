@@ -166,8 +166,8 @@ video-evidence-kit/
 
 **Files outside repository:**
 
-- `/Users/robin/workspace/kko/kko/useful-tool/research/frame-packs/stage04-scrapling-001`
-- `/Users/robin/workspace/kko/kko/useful-tool/research/ANTIGRAVITY-STAGE-04-FRAME-PACK-001-PROMPT.md`
+- `<research-root>/frame-packs/stage04-scrapling-001`
+- `<research-root>/ANTIGRAVITY-STAGE-04-FRAME-PACK-001-PROMPT.md`
 
 - [ ] Verify both output paths and their staging/quarantine siblings are absent.
 - [ ] Import the fourteen existing high-resolution Scrapling keyframes with their sealed timestamps.
