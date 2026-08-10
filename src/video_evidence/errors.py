@@ -17,11 +17,51 @@ ERROR_EXIT_CODES = {
     "VERIFICATION_FAILED": 7,
 }
 
-_DOMAIN_CODES = frozenset(ERROR_EXIT_CODES) - {"INTERNAL_ERROR"}
+_CORE_MARKER_CODES = {
+    "OUTPUT_EXISTS": "OUTPUT_EXISTS",
+    "DEPENDENCY_MISSING": "DEPENDENCY_MISSING",
+    "NETWORK_DISABLED": "NETWORK_DISABLED",
+    "ACQUISITION_FAILED": "ACQUISITION_FAILED",
+    "VERIFICATION_FAILED": "VERIFICATION_FAILED",
+    "INVALID_CONFIGURATION": "ACQUISITION_FAILED",
+    "DNS_RESOLUTION_FAILED": "ACQUISITION_FAILED",
+    "NETWORK_DESTINATION_DENIED": "ACQUISITION_FAILED",
+    "UNSAFE_MEDIA_REFERENCE": "ACQUISITION_FAILED",
+    "INVALID_OUTPUT": "ACQUISITION_FAILED",
+    "INVALID_OUTPUT_PARENT": "ACQUISITION_FAILED",
+    "OUTPUT_PARENT_CHANGED": "ACQUISITION_FAILED",
+    "OUTPUT_PARENT_UNBOUND": "ACQUISITION_FAILED",
+    "DIRECTORY_OPEN_FAILED": "ACQUISITION_FAILED",
+    "DIRECTORY_RACE": "ACQUISITION_FAILED",
+    "COPY_FAILED": "ACQUISITION_FAILED",
+    "RENAME_FAILED": "ACQUISITION_FAILED",
+    "CLEANUP_RESIDUAL": "ACQUISITION_FAILED",
+    "PLATFORM_UNSAFE": "DEPENDENCY_MISSING",
+    "PACK_CHANGED": "VERIFICATION_FAILED",
+    "PACK_ROOT_REPLACED": "VERIFICATION_FAILED",
+    "FRAME_READ": "VERIFICATION_FAILED",
+    "STAGING_CREATE_RACE": "VERIFICATION_FAILED",
+    "STAGING_NAMESPACE_MISMATCH": "VERIFICATION_FAILED",
+    "PROMOTION_SOURCE_MISMATCH": "VERIFICATION_FAILED",
+    "STAGING_PRESERVED": "VERIFICATION_FAILED",
+    "STAGING_QUARANTINE_IDENTITY_MISMATCH": "VERIFICATION_FAILED",
+    "STAGING_QUARANTINED": "VERIFICATION_FAILED",
+    "STAGING_UNANCHORED": "VERIFICATION_FAILED",
+    "ANCHORED_STAGING": "VERIFICATION_FAILED",
+    "FINAL_NAMESPACE_MISSING": "VERIFICATION_FAILED",
+    "FINAL_RETAINED": "VERIFICATION_FAILED",
+    "FINAL_QUARANTINE_IDENTITY_MISMATCH": "VERIFICATION_FAILED",
+    "FINAL_QUARANTINED": "VERIFICATION_FAILED",
+}
 _MARKER = re.compile(
-    r"^(?P<code>"
-    + "|".join(sorted(_DOMAIN_CODES))
-    + r")(?:\s*:\s*(?P<detail>.*))?$"
+    r"^(?P<marker>[A-Z][A-Z0-9_]*):(?:\s*(?P<detail>.*))?$"
+)
+_RUNTIME_MARKERS = frozenset({"PLATFORM_UNSAFE"})
+_LEGACY_VERIFICATION_LINES = frozenset(
+    {
+        "evidence pack verification failed:",
+        "evidence pack verification did not return a manifest digest",
+    }
 )
 _ANSI_ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 _URL = re.compile(r"(?i)(?:https?|file|ftp)://[^\s]+")
@@ -46,6 +86,10 @@ _DEFAULT_MESSAGES = {
 }
 
 
+class CliInputError(ValueError):
+    """Raised only for command-line values rejected by the CLI adapter."""
+
+
 @dataclass(frozen=True)
 class ClassifiedError:
     """One stable public error code, sanitized message, and process exit code."""
@@ -58,6 +102,18 @@ class ClassifiedError:
 def _first_line(value: object) -> str:
     text = str(value)
     return text.splitlines()[0] if text.splitlines() else text
+
+
+def _error_payload(error: BaseException) -> str:
+    if isinstance(error, OSError) and isinstance(error.strerror, str):
+        return error.strerror
+    return str(error)
+
+
+def exception_marker(error: BaseException) -> str | None:
+    """Return only an exact first-token marker from a core exception payload."""
+    match = _MARKER.fullmatch(_first_line(_error_payload(error)))
+    return match.group("marker") if match is not None else None
 
 
 def _sanitize_message(value: object, sensitive_values: Sequence[object]) -> str:
@@ -95,22 +151,37 @@ def classify_exception(
     """
     code: str
     detail: str
-    first_line = _first_line(error)
+    first_line = _first_line(_error_payload(error))
 
-    if isinstance(error, FileExistsError):
-        code = "OUTPUT_EXISTS"
-        detail = first_line
-    elif isinstance(error, ValueError):
-        marker = _MARKER.fullmatch(first_line)
-        if marker is None:
-            code = "INVALID_INPUT"
-            detail = first_line
-        else:
-            code = marker.group("code")
-            detail = marker.group("detail") or ""
-    elif isinstance(error, TypeError):
+    if isinstance(error, CliInputError):
         code = "INVALID_INPUT"
         detail = first_line
+    elif isinstance(error, FileExistsError):
+        code = "OUTPUT_EXISTS"
+        detail = first_line
+    elif (
+        isinstance(error, ValueError)
+        and first_line in _LEGACY_VERIFICATION_LINES
+    ):
+        code = "VERIFICATION_FAILED"
+        detail = ""
+    elif isinstance(error, (ValueError, OSError, RuntimeError)):
+        marker = _MARKER.fullmatch(first_line)
+        marker_name = marker.group("marker") if marker is not None else None
+        runtime_marker_supported = not isinstance(error, RuntimeError) or (
+            marker_name in _RUNTIME_MARKERS
+        )
+        if (
+            marker is not None
+            and marker_name in _CORE_MARKER_CODES
+            and runtime_marker_supported
+        ):
+            assert marker_name is not None
+            code = _CORE_MARKER_CODES[marker_name]
+            detail = marker.group("detail") or ""
+        else:
+            code = "INTERNAL_ERROR"
+            detail = ""
     else:
         code = "INTERNAL_ERROR"
         detail = ""

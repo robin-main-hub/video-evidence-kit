@@ -16,6 +16,7 @@ import pytest
 
 import video_evidence
 import video_evidence.cli as cli
+from video_evidence.errors import CliInputError
 from video_evidence.manifest import VerificationReport, verify_pack
 from video_evidence.pack import FrameInput
 
@@ -264,6 +265,52 @@ def test_import_frames_defaults_and_split_first_for_frame_and_tool(
     }
 
 
+@pytest.mark.parametrize(
+    "forged_tool",
+    [
+        "video-evidence=99.0-forged",
+        "VIDEO-EVIDENCE=99.0-forged",
+        "Video-Evidence=99.0-forged",
+    ],
+)
+def test_import_frames_rejects_reserved_provenance_tool_under_nfc_casefold(
+    forged_tool: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    called = False
+
+    def fake_import(*_args: object, **_kwargs: object) -> Path:
+        nonlocal called
+        called = True
+        return tmp_path / "should-not-exist"
+
+    monkeypatch.setattr(cli, "import_frames", fake_import)
+
+    assert cli.main(
+        [
+            "import-frames",
+            "--output",
+            os.fspath(tmp_path / "pack"),
+            "--pack-id",
+            "pack-id",
+            "--source-locator",
+            "opaque",
+            "--frame",
+            f"1000={tmp_path / 'frame.png'}",
+            "--tool",
+            forged_tool,
+            "--json",
+        ]
+    ) == 2
+
+    payload = _read_json_output(capsys)
+    assert payload["error"]["code"] == "INVALID_INPUT"
+    assert "99.0-forged" not in payload["error"]["message"]
+    assert called is False
+
+
 def test_pack_local_parses_both_timestamp_forms_and_forwards_paths(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -436,15 +483,119 @@ def test_invalid_verification_report_is_verification_failure_without_leakage(
     assert "Traceback" not in captured.out + captured.err
 
 
+def test_malformed_handoff_pack_is_verification_failure_with_real_core(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    malformed_pack = tmp_path / "malformed-pack"
+    malformed_pack.mkdir()
+    (malformed_pack / "manifest.json").write_text("{}", encoding="utf-8")
+
+    assert cli.main(
+        [
+            "handoff",
+            os.fspath(malformed_pack),
+            "--output",
+            os.fspath(tmp_path / "handoff.md"),
+            "--json",
+        ]
+    ) == 7
+
+    payload = _read_json_output(capsys)
+    assert payload["error"] == {
+        "code": "VERIFICATION_FAILED",
+        "message": "verification failed",
+    }
+
+
+def test_exact_core_invalid_input_marker_is_wrapped_as_typed_cli_input_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    def fail(*_args: object, **_kwargs: object) -> Path:
+        raise ValueError("INVALID_INPUT: source is missing")
+
+    monkeypatch.setattr(cli, "pack_local", fail)
+
+    assert cli.main(
+        [
+            "pack-local",
+            "--video",
+            os.fspath(tmp_path / "missing.mp4"),
+            "--output",
+            os.fspath(tmp_path / "pack"),
+            "--timestamp",
+            "1000",
+            "--json",
+        ]
+    ) == 2
+
+    payload = _read_json_output(capsys)
+    assert payload["error"]["code"] == "INVALID_INPUT"
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        ["--pack-id", "unsafe pack id"],
+        ["--source-locator", "/Users/private/source.png"],
+        ["--acquisition-method", " surrounding whitespace "],
+    ],
+)
+def test_cli_owned_import_metadata_validation_uses_typed_input_errors(
+    extra: list[str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    arguments = {
+        "--pack-id": "safe-pack",
+        "--source-locator": "opaque",
+        "--acquisition-method": "frame-import",
+    }
+    arguments[extra[0]] = extra[1]
+    called = False
+
+    def fake_import(*_args: object, **_kwargs: object) -> Path:
+        nonlocal called
+        called = True
+        return tmp_path / "pack"
+
+    monkeypatch.setattr(cli, "import_frames", fake_import)
+    argv = [
+        "import-frames",
+        "--output",
+        os.fspath(tmp_path / "pack"),
+        "--pack-id",
+        arguments["--pack-id"],
+        "--source-locator",
+        arguments["--source-locator"],
+        "--acquisition-method",
+        arguments["--acquisition-method"],
+        "--frame",
+        f"1000={tmp_path / 'frame.png'}",
+        "--json",
+    ]
+
+    assert cli.main(argv) == 2
+
+    payload = _read_json_output(capsys)
+    assert payload["error"]["code"] == "INVALID_INPUT"
+    assert called is False
+
+
 @pytest.mark.parametrize(
     ("error", "code", "exit_code"),
     [
-        (ValueError("INVALID_INPUT: bad value"), "INVALID_INPUT", 2),
+        (CliInputError("bad value"), "INVALID_INPUT", 2),
         (ValueError("OUTPUT_EXISTS: already present"), "OUTPUT_EXISTS", 3),
         (ValueError("DEPENDENCY_MISSING: ffmpeg"), "DEPENDENCY_MISSING", 4),
         (ValueError("NETWORK_DISABLED: authorization required"), "NETWORK_DISABLED", 5),
         (ValueError("ACQUISITION_FAILED: tool failed"), "ACQUISITION_FAILED", 6),
         (ValueError("VERIFICATION_FAILED: pack failed"), "VERIFICATION_FAILED", 7),
+        (ValueError("unknown implementation failure"), "INTERNAL_ERROR", 1),
+        (TypeError("programming contract violation"), "INTERNAL_ERROR", 1),
         (RuntimeError("unexpected implementation detail"), "INTERNAL_ERROR", 1),
     ],
 )
@@ -500,7 +651,10 @@ def test_argparse_error_uses_json_shape_when_json_appears_anywhere(
     payload = _read_json_output(capsys)
     assert payload["ok"] is False
     assert payload["command"] == "pack-local"
-    assert payload["error"]["code"] == "INVALID_INPUT"
+    assert payload["error"] == {
+        "code": "INVALID_INPUT",
+        "message": "invalid command-line arguments",
+    }
 
 
 def test_argparse_human_error_is_concise_and_main_does_not_raise_system_exit(
@@ -510,8 +664,89 @@ def test_argparse_human_error_is_concise_and_main_does_not_raise_system_exit(
 
     captured = capsys.readouterr()
     assert captured.out == ""
-    assert captured.err.startswith("error: INVALID_INPUT: ")
+    assert captured.err == (
+        "error: INVALID_INPUT: invalid command-line arguments\n"
+    )
     assert "Traceback" not in captured.err
+
+
+@pytest.mark.parametrize(
+    ("argv", "secret"),
+    [
+        (
+            ["doctor", "--json", "--unknown=https://private.invalid/?token=inline"],
+            "inline",
+        ),
+        (["doctor", "--json", "--opaque", "separate-secret"], "separate-secret"),
+        (["doctor", "--json", "opaque-positional-secret"], "opaque-positional-secret"),
+        (
+            ["--json", "https://private.invalid/positional?token=url-secret"],
+            "url-secret",
+        ),
+        (
+            [
+                "import-frames",
+                "--output",
+                "pack",
+                "--pack-id",
+                "id",
+                "--source-locator",
+                "opaque-locator-secret",
+                "--frame",
+                "1000=frame.png",
+                "--source-type=forged-choice-secret",
+                "--json",
+            ],
+            "forged-choice-secret",
+        ),
+    ],
+)
+def test_argparse_json_errors_never_republish_any_argv_derived_text(
+    argv: list[str],
+    secret: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert cli.main(argv) == 2
+
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert payload["error"] == {
+        "code": "INVALID_INPUT",
+        "message": "invalid command-line arguments",
+    }
+    assert secret not in captured.out + captured.err
+    assert "https://" not in captured.out + captured.err
+    assert "opaque-locator-secret" not in captured.out + captured.err
+    assert "Traceback" not in captured.out + captured.err
+
+
+def test_argparse_human_error_never_republishes_inline_or_separate_values(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    argv = [
+        "doctor",
+        "--api-key=inline-secret",
+        "--locator",
+        "separate-secret",
+        "https://private.invalid/?token=url-secret",
+    ]
+
+    assert cli.main(argv) == 2
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == (
+        "error: INVALID_INPUT: invalid command-line arguments\n"
+    )
+    for secret in (
+        "inline-secret",
+        "separate-secret",
+        "url-secret",
+        "https://",
+        "--api-key",
+        "--locator",
+    ):
+        assert secret not in captured.err
 
 
 @pytest.mark.parametrize(

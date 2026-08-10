@@ -7,14 +7,20 @@ import json
 import os
 import re
 import sys
+import unicodedata
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
-from pathlib import Path
-from typing import NoReturn, TextIO
+from pathlib import Path, PureWindowsPath
+from typing import Callable, NoReturn, TextIO, TypeVar
 
 from . import __version__
 from .acquire import doctor, pack_local, pack_url
-from .errors import ClassifiedError, classify_exception
+from .errors import (
+    ClassifiedError,
+    CliInputError,
+    classify_exception,
+    exception_marker,
+)
 from .handoff import generate_handoff
 from .manifest import verify_pack
 from .pack import FrameInput, import_frames
@@ -30,11 +36,14 @@ _COMMANDS = (
     "pack-url",
 )
 _INTEGER_TIMESTAMP = re.compile(r"[0-9]+")
+_PACK_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+_WINDOWS_ABSOLUTE = re.compile(r"^[A-Za-z]:[\\/]")
 _RFC3339 = re.compile(
     r"[0-9]{4}-[0-9]{2}-[0-9]{2}T"
     r"[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?"
     r"(?:Z|[+-][0-9]{2}:[0-9]{2})"
 )
+_Result = TypeVar("_Result")
 
 
 class _ParserFailure(Exception):
@@ -129,7 +138,7 @@ def _build_parser() -> _ArgumentParser:
 
 
 def _invalid_input(message: str) -> NoReturn:
-    raise ValueError(f"INVALID_INPUT: {message}")
+    raise CliInputError(message)
 
 
 def _parse_timestamp(value: str) -> int:
@@ -163,7 +172,72 @@ def _parse_tool(value: str) -> tuple[str, str]:
         or any(ord(character) < 32 or ord(character) == 127 for character in value)
     ):
         _invalid_input("tool must use nonempty NAME=VERSION")
+    if unicodedata.normalize("NFC", name).casefold() == "video-evidence":
+        _invalid_input("tool name is reserved")
     return name, version
+
+
+def _valid_cli_text(value: str) -> bool:
+    return (
+        bool(value)
+        and value == value.strip()
+        and all(ord(character) >= 32 and ord(character) != 127 for character in value)
+    )
+
+
+def _parse_pack_id(value: str) -> str:
+    if not _valid_cli_text(value) or _PACK_ID.fullmatch(value) is None:
+        _invalid_input("pack-id must be a safe identifier")
+    return value
+
+
+def _parse_source_locator(value: str) -> str:
+    if (
+        not _valid_cli_text(value)
+        or value.casefold().startswith("file:")
+        or value.startswith(("/", "\\"))
+        or PureWindowsPath(value).is_absolute()
+        or _WINDOWS_ABSOLUTE.match(value) is not None
+    ):
+        _invalid_input("source-locator must be opaque and non-absolute")
+    return value
+
+
+def _parse_acquisition_method(value: str) -> str:
+    if not _valid_cli_text(value):
+        _invalid_input("acquisition-method must be nonempty without controls")
+    return value
+
+
+def _parse_agent_name(value: str | None) -> str | None:
+    if value is None:
+        return None
+    normalized = unicodedata.normalize("NFC", value)
+    if (
+        not _valid_cli_text(value)
+        or len(value) > 80
+        or len(normalized) > 80
+        or any(
+            unicodedata.category(character).startswith("C")
+            or (character.isspace() and character != " ")
+            for character in normalized
+        )
+    ):
+        _invalid_input("agent-name is invalid")
+    return normalized
+
+
+def _call_core(
+    operation: Callable[..., _Result],
+    *args: object,
+    **kwargs: object,
+) -> _Result:
+    try:
+        return operation(*args, **kwargs)
+    except ValueError as error:
+        if exception_marker(error) == "INVALID_INPUT":
+            raise CliInputError("invalid input") from None
+        raise
 
 
 def _current_utc_rfc3339() -> str:
@@ -194,7 +268,7 @@ def _path_result(value: os.PathLike[str] | str) -> dict[str, str]:
 def _run_command(arguments: argparse.Namespace) -> object:
     command = arguments.command
     if command == "doctor":
-        return doctor()
+        return _call_core(doctor)
     if command == "verify":
         report = verify_pack(arguments.pack)
         if not report.ok or report.manifest_sha256 is None:
@@ -205,15 +279,21 @@ def _run_command(arguments: argparse.Namespace) -> object:
         }
     if command == "handoff":
         return _path_result(
-            generate_handoff(arguments.pack, arguments.output, arguments.agent_name)
+            _call_core(
+                generate_handoff,
+                arguments.pack,
+                arguments.output,
+                _parse_agent_name(arguments.agent_name),
+            )
         )
     if command == "import-frames":
         frames = tuple(_parse_frame(value) for value in arguments.frame)
         timestamps = tuple(frame.timestamp_ms for frame in frames)
-        tools = {"video-evidence": __version__}
+        tools: dict[str, str] = {}
         for value in arguments.tool:
             name, version = _parse_tool(value)
             tools[name] = version
+        tools["video-evidence"] = __version__
         interval_start = (
             min(timestamps)
             if arguments.interval_start is None
@@ -227,12 +307,14 @@ def _run_command(arguments: argparse.Namespace) -> object:
         if interval_end < interval_start:
             _invalid_input("interval-end must be greater than or equal to interval-start")
         metadata = {
-            "pack_id": arguments.pack_id,
+            "pack_id": _parse_pack_id(arguments.pack_id),
             "created_at": _parse_created_at(arguments.created_at),
             "source": {
                 "type": arguments.source_type,
-                "locator": arguments.source_locator,
-                "acquisition_method": arguments.acquisition_method,
+                "locator": _parse_source_locator(arguments.source_locator),
+                "acquisition_method": _parse_acquisition_method(
+                    arguments.acquisition_method
+                ),
                 "tools": tools,
             },
             "requested_interval": {
@@ -240,14 +322,19 @@ def _run_command(arguments: argparse.Namespace) -> object:
                 "end_ms": interval_end,
             },
         }
-        return _path_result(import_frames(frames, arguments.output, metadata))
+        return _path_result(
+            _call_core(import_frames, frames, arguments.output, metadata)
+        )
     if command == "pack-local":
         timestamps = _parse_timestamps(arguments.timestamp)
-        return _path_result(pack_local(arguments.video, arguments.output, timestamps))
+        return _path_result(
+            _call_core(pack_local, arguments.video, arguments.output, timestamps)
+        )
     if command == "pack-url":
         timestamps = _parse_timestamps(arguments.timestamp)
         return _path_result(
-            pack_url(
+            _call_core(
+                pack_url,
                 arguments.url,
                 arguments.output,
                 timestamps,
@@ -354,9 +441,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         arguments = parser.parse_args(raw_argv)
     except _ParserExit as exit_request:
         return exit_request.status
-    except _ParserFailure as parse_error:
+    except _ParserFailure:
         classified = classify_exception(
-            ValueError(f"INVALID_INPUT: {parse_error.message}"),
+            CliInputError("invalid command-line arguments"),
             sensitive_values=_sensitive_values(raw_argv),
         )
         _emit_error(command, classified, json_output)
