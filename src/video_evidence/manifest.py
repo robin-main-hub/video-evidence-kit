@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import json
+import errno
 import os
 import re
+import secrets
+import stat
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -18,6 +21,14 @@ from .timecode import format_timecode
 
 SCHEMA_VERSION = "video-evidence-pack-v1"
 VERIFIER_VERSION = "0.1.0"
+
+# Public verification budgets for bounded work on untrusted packs.
+MAX_MANIFEST_BYTES = 1024 * 1024
+MAX_TREE_ENTRIES = 4096
+MAX_TREE_DEPTH = 4
+MAX_ERRORS = 100
+MAX_DECLARED_TOTAL_BYTES = 1024 * 1024 * 1024
+MAX_FRAMES = 999
 
 _TOP_LEVEL_KEYS = {
     "schema_version",
@@ -50,7 +61,9 @@ _CREATED_AT_PATTERN = re.compile(
     r"[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:Z|\+00:00)"
 )
 _SHA256_PATTERN = re.compile(r"[0-9a-f]{64}")
+_ASCII_CONTROL_PATTERN = re.compile(r"[\x00-\x1f\x7f]")
 _MAX_PNG_DIMENSION = 0x7FFF_FFFF
+_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
 
 @dataclass(frozen=True)
@@ -67,6 +80,14 @@ class VerificationReport:
         if not self.ok:
             details = "\n".join(self.errors)
             raise ValueError(f"evidence pack verification failed:\n{details}")
+
+
+@dataclass(frozen=True)
+class _FileSnapshot:
+    identity: tuple[int, int, int, int, int]
+    byte_count: int
+    sha256: str
+    png_dimensions: tuple[int, int] | None
 
 
 def sha256_file(path: Path) -> str:
@@ -94,15 +115,20 @@ def _is_int(value: object) -> bool:
 
 
 def _is_nonempty_string(value: object) -> bool:
-    return isinstance(value, str) and bool(value.strip())
+    return (
+        isinstance(value, str)
+        and bool(value)
+        and value == value.strip()
+        and _ASCII_CONTROL_PATTERN.search(value) is None
+    )
 
 
 def _is_safe_pack_id(value: object) -> bool:
-    return isinstance(value, str) and _PACK_ID_PATTERN.fullmatch(value) is not None
+    return _is_nonempty_string(value) and _PACK_ID_PATTERN.fullmatch(value) is not None
 
 
 def _is_utc_rfc3339(value: object) -> bool:
-    if not isinstance(value, str) or _CREATED_AT_PATTERN.fullmatch(value) is None:
+    if not _is_nonempty_string(value) or _CREATED_AT_PATTERN.fullmatch(value) is None:
         return False
     normalized = value[:-1] + "+00:00" if value.endswith("Z") else value
     try:
@@ -135,7 +161,7 @@ def _has_symlink_component(pack_root: Path, relative_path: PurePosixPath) -> boo
 
 
 def _safe_evidence_path(value: object, category: str) -> PurePosixPath | None:
-    if not isinstance(value, str) or not value or "\x00" in value:
+    if not _is_nonempty_string(value):
         return None
     if "\\" in value or PureWindowsPath(value).is_absolute():
         return None
@@ -145,6 +171,8 @@ def _safe_evidence_path(value: object, category: str) -> PurePosixPath | None:
     if path.is_absolute() or len(path.parts) != 2:
         return None
     if path.parts[0] != category or path.parts[1] in {"", ".", ".."}:
+        return None
+    if path.name != path.name.strip():
         return None
     if any(part == ".." for part in path.parts):
         return None
@@ -208,7 +236,8 @@ def _copy_source(source_value: object) -> dict[str, object]:
     if not _is_nonempty_string(acquisition_method):
         raise ValueError("metadata acquisition method must be nonempty")
     if not isinstance(tools, Mapping) or not all(
-        isinstance(key, str) and isinstance(item, str) for key, item in tools.items()
+        _is_nonempty_string(key) and _is_nonempty_string(item)
+        for key, item in tools.items()
     ):
         raise ValueError("metadata source tools must map strings to strings")
 
@@ -245,6 +274,106 @@ def _spec_path(spec: Mapping[str, object], category: str) -> object:
     return spec["path"] if has_path else spec["file"]
 
 
+def _open_pack_root(pack_root: Path) -> int:
+    if os.path.lexists(pack_root) and pack_root.is_symlink():
+        raise ValueError("pack root must not be a symlink")
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        root_fd = os.open(pack_root, flags)
+    except OSError as exc:
+        raise ValueError("pack root is missing or is not a directory") from exc
+    if not stat.S_ISDIR(os.fstat(root_fd).st_mode):
+        os.close(root_fd)
+        raise ValueError("pack root is missing or is not a directory")
+    return root_fd
+
+
+def _entry_exists(directory_fd: int, name: str) -> bool:
+    try:
+        os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def _unlink_manifest_identity(
+    root_fd: int, identity: tuple[int, int]
+) -> bool:
+    try:
+        current = os.stat("manifest.json", dir_fd=root_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    if (
+        not stat.S_ISREG(current.st_mode)
+        or (current.st_dev, current.st_ino) != identity
+    ):
+        return False
+    os.unlink("manifest.json", dir_fd=root_fd)
+    os.fsync(root_fd)
+    return True
+
+
+def _write_new_manifest(pack_root: Path, payload: bytes) -> tuple[int, int]:
+    root_fd = _open_pack_root(pack_root)
+    temporary_name: str | None = None
+    temporary_fd: int | None = None
+    created_identity: tuple[int, int] | None = None
+    completed = False
+    try:
+        if _entry_exists(root_fd, "manifest.json"):
+            raise ValueError("manifest.json already exists")
+
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        for _ in range(128):
+            candidate = f".manifest.json.{secrets.token_hex(16)}.tmp"
+            try:
+                temporary_fd = os.open(candidate, flags, 0o600, dir_fd=root_fd)
+            except FileExistsError:
+                continue
+            temporary_name = candidate
+            break
+        else:
+            raise OSError("could not reserve a manifest temporary file")
+
+        view = memoryview(payload)
+        while view:
+            written = os.write(temporary_fd, view)
+            if written <= 0:
+                raise OSError("manifest temporary write made no progress")
+            view = view[written:]
+        os.fsync(temporary_fd)
+        os.close(temporary_fd)
+        temporary_fd = None
+
+        if _entry_exists(root_fd, "manifest.json"):
+            raise ValueError("manifest.json already exists")
+        os.replace(
+            temporary_name,
+            "manifest.json",
+            src_dir_fd=root_fd,
+            dst_dir_fd=root_fd,
+        )
+        temporary_name = None
+        created = os.stat("manifest.json", dir_fd=root_fd, follow_symlinks=False)
+        if not stat.S_ISREG(created.st_mode):
+            raise OSError("atomic manifest destination is not a regular file")
+        created_identity = (created.st_dev, created.st_ino)
+        os.fsync(root_fd)
+        completed = True
+        return created_identity
+    finally:
+        if temporary_fd is not None:
+            os.close(temporary_fd)
+        if temporary_name is not None:
+            try:
+                os.unlink(temporary_name, dir_fd=root_fd)
+            except FileNotFoundError:
+                pass
+        if created_identity is not None and not completed:
+            _unlink_manifest_identity(root_fd, created_identity)
+        os.close(root_fd)
+
+
 def build_manifest(
     pack_root: Path,
     metadata: Mapping[str, object],
@@ -253,14 +382,16 @@ def build_manifest(
 ) -> dict[str, object]:
     """Build and canonically write a v1 manifest from files already in a pack."""
     root = Path(pack_root)
+    if os.path.lexists(root) and root.is_symlink():
+        raise ValueError("pack root must not be a symlink")
     if not isinstance(metadata, Mapping):
         raise ValueError("metadata must be an object")
     if isinstance(frame_specs, (str, bytes)) or not isinstance(frame_specs, Sequence):
         raise ValueError("frame specifications must be a sequence")
     if not frame_specs:
         raise ValueError("at least one frame is required")
-    if len(frame_specs) > 999:
-        raise ValueError("v1 packs support at most 999 frames")
+    if len(frame_specs) > MAX_FRAMES:
+        raise ValueError(f"v1 packs support at most {MAX_FRAMES} frames")
 
     pack_id = metadata.get("pack_id")
     created_at = metadata.get("created_at")
@@ -336,16 +467,239 @@ def build_manifest(
         },
     }
 
-    manifest_path = root / "manifest.json"
-    if manifest_path.is_symlink():
-        raise ValueError("manifest.json must not be a symlink")
-    root.mkdir(parents=True, exist_ok=True)
-    manifest_path.write_bytes(_canonical_bytes(manifest))
+    created_identity = _write_new_manifest(root, _canonical_bytes(manifest))
+    report = verify_pack(root)
+    if not report.ok:
+        cleanup_fd = _open_pack_root(root)
+        try:
+            removed = _unlink_manifest_identity(cleanup_fd, created_identity)
+        finally:
+            os.close(cleanup_fd)
+        details = "; ".join(report.errors)
+        if not removed:
+            details = f"{details}; MANIFEST_CLEANUP: created manifest identity changed"
+        raise ValueError(f"manifest self-verification failed: {details}")
     return manifest
 
 
 def _error(errors: list[str], code: str, message: str) -> None:
-    errors.append(f"{code}: {message}")
+    if len(errors) < MAX_ERRORS:
+        errors.append(f"{code}: {message}")
+
+
+def _stat_identity(value: os.stat_result) -> tuple[int, int, int, int, int]:
+    return (
+        value.st_dev,
+        value.st_ino,
+        value.st_mode,
+        value.st_size,
+        value.st_mtime_ns,
+    )
+
+
+def _png_dimensions_from_header(header: bytes) -> tuple[int, int]:
+    if len(header) < 33 or header[:8] != _PNG_SIGNATURE:
+        raise ValueError("invalid or truncated PNG signature")
+    if int.from_bytes(header[8:12], "big") != 13 or header[12:16] != b"IHDR":
+        raise ValueError("PNG first chunk must be a 13-byte IHDR")
+    width = int.from_bytes(header[16:20], "big")
+    height = int.from_bytes(header[20:24], "big")
+    if not (1 <= width <= _MAX_PNG_DIMENSION and 1 <= height <= _MAX_PNG_DIMENSION):
+        raise ValueError("PNG dimensions are invalid")
+    return width, height
+
+
+def _open_relative_regular(
+    root_fd: int,
+    relative_path: PurePosixPath,
+    errors: list[str],
+    code_prefix: str,
+    subject: str,
+) -> tuple[int, os.stat_result] | None:
+    directory_fd = os.dup(root_fd)
+    directory_flags = (
+        os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    )
+    try:
+        for component in relative_path.parts[:-1]:
+            try:
+                before = os.stat(component, dir_fd=directory_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                _error(errors, f"{code_prefix}_MISSING", f"{subject} is missing")
+                return None
+            if stat.S_ISLNK(before.st_mode):
+                _error(errors, f"{code_prefix}_SYMLINK", f"{subject} contains a symlink")
+                return None
+            if not stat.S_ISDIR(before.st_mode):
+                _error(errors, f"{code_prefix}_NOT_FILE", f"{subject} parent is not a directory")
+                return None
+            try:
+                next_fd = os.open(component, directory_flags, dir_fd=directory_fd)
+            except OSError as exc:
+                code = f"{code_prefix}_SYMLINK" if exc.errno == errno.ELOOP else f"{code_prefix}_OPEN"
+                _error(errors, code, f"cannot open {subject}: {exc}")
+                return None
+            after = os.fstat(next_fd)
+            if _stat_identity(before) != _stat_identity(after):
+                os.close(next_fd)
+                _error(errors, "DECLARED_FILE_MUTATION", f"{subject} parent changed while opening")
+                return None
+            os.close(directory_fd)
+            directory_fd = next_fd
+
+        name = relative_path.parts[-1]
+        try:
+            before = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            _error(errors, f"{code_prefix}_MISSING", f"{subject} is missing")
+            return None
+        if stat.S_ISLNK(before.st_mode):
+            _error(errors, f"{code_prefix}_SYMLINK", f"{subject} is a symlink")
+            return None
+        if not stat.S_ISREG(before.st_mode):
+            _error(errors, f"{code_prefix}_NOT_FILE", f"{subject} is not a regular file")
+            return None
+        file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        try:
+            file_fd = os.open(name, file_flags, dir_fd=directory_fd)
+        except OSError as exc:
+            code = f"{code_prefix}_SYMLINK" if exc.errno == errno.ELOOP else f"{code_prefix}_OPEN"
+            _error(errors, code, f"cannot open {subject}: {exc}")
+            return None
+        opened = os.fstat(file_fd)
+        if not stat.S_ISREG(opened.st_mode):
+            os.close(file_fd)
+            _error(errors, f"{code_prefix}_NOT_FILE", f"{subject} is not a regular file")
+            return None
+        if _stat_identity(before) != _stat_identity(opened):
+            os.close(file_fd)
+            _error(errors, "DECLARED_FILE_MUTATION", f"{subject} changed while opening")
+            return None
+        return file_fd, opened
+    finally:
+        os.close(directory_fd)
+
+
+def _read_declared_snapshot(
+    root_fd: int,
+    relative_path: PurePosixPath,
+    errors: list[str],
+    cache: dict[tuple[int, int, int, int, int], _FileSnapshot],
+    code_prefix: str,
+    subject: str,
+) -> _FileSnapshot | None:
+    opened = _open_relative_regular(
+        root_fd, relative_path, errors, code_prefix, subject
+    )
+    if opened is None:
+        return None
+    file_fd, before = opened
+    identity = _stat_identity(before)
+    try:
+        cached = cache.get(identity)
+        if cached is not None:
+            after = os.fstat(file_fd)
+            if _stat_identity(after) != identity:
+                _error(errors, "DECLARED_FILE_MUTATION", f"{subject} changed while verifying")
+                return None
+            return cached
+
+        if sum(item.byte_count for item in cache.values()) + before.st_size > MAX_DECLARED_TOTAL_BYTES:
+            _error(
+                errors,
+                "DECLARED_BYTES_LIMIT",
+                f"declared files exceed {MAX_DECLARED_TOTAL_BYTES} bytes",
+            )
+            return None
+
+        digest = sha256()
+        header = bytearray()
+        byte_count = 0
+        while True:
+            chunk = os.read(file_fd, 1024 * 1024)
+            if not chunk:
+                break
+            byte_count += len(chunk)
+            digest.update(chunk)
+            if len(header) < 33:
+                header.extend(chunk[: 33 - len(header)])
+        after = os.fstat(file_fd)
+        if _stat_identity(after) != identity or byte_count != before.st_size:
+            _error(errors, "DECLARED_FILE_MUTATION", f"{subject} changed while verifying")
+            return None
+        png_dimensions = None
+        if code_prefix == "FRAME":
+            try:
+                png_dimensions = _png_dimensions_from_header(bytes(header))
+            except ValueError as exc:
+                _error(errors, "FRAME_PNG", f"{subject} is not a readable PNG: {exc}")
+        snapshot = _FileSnapshot(
+            identity=identity,
+            byte_count=byte_count,
+            sha256=digest.hexdigest(),
+            png_dimensions=png_dimensions,
+        )
+        cache[identity] = snapshot
+        return snapshot
+    except OSError as exc:
+        _error(errors, f"{code_prefix}_READ", f"cannot inspect {subject}: {exc}")
+        return None
+    finally:
+        os.close(file_fd)
+
+
+def _read_manifest_bytes(
+    root_fd: int, errors: list[str]
+) -> tuple[bytes, str] | None:
+    opened = _open_relative_regular(
+        root_fd,
+        PurePosixPath("manifest.json"),
+        errors,
+        "MANIFEST",
+        "manifest.json",
+    )
+    if opened is None:
+        return None
+    manifest_fd, before = opened
+    try:
+        if before.st_size > MAX_MANIFEST_BYTES:
+            _error(
+                errors,
+                "MANIFEST_TOO_LARGE",
+                f"manifest.json exceeds {MAX_MANIFEST_BYTES} bytes",
+            )
+            return None
+        payload = bytearray()
+        while len(payload) <= MAX_MANIFEST_BYTES:
+            chunk = os.read(
+                manifest_fd,
+                min(1024 * 1024, MAX_MANIFEST_BYTES + 1 - len(payload)),
+            )
+            if not chunk:
+                break
+            payload.extend(chunk)
+        if len(payload) > MAX_MANIFEST_BYTES:
+            _error(
+                errors,
+                "MANIFEST_TOO_LARGE",
+                f"manifest.json exceeds {MAX_MANIFEST_BYTES} bytes",
+            )
+            return None
+        after = os.fstat(manifest_fd)
+        if _stat_identity(after) != _stat_identity(before) or len(payload) != before.st_size:
+            _error(
+                errors,
+                "MANIFEST_MUTATION",
+                "manifest.json changed while being read",
+            )
+            return None
+        result = bytes(payload)
+        return result, sha256(result).hexdigest()
+    except OSError as exc:
+        _error(errors, "MANIFEST_READ", f"cannot read manifest.json: {exc}")
+        return None
+    finally:
+        os.close(manifest_fd)
 
 
 def _exact_object(
@@ -363,41 +717,107 @@ def _exact_object(
     return value
 
 
-def _scan_tree(pack_root: Path, errors: list[str]) -> tuple[set[str], set[str]]:
+def _scan_tree(
+    root_fd: int, errors: list[str]
+) -> tuple[set[str], set[str], bool]:
     files: set[str] = set()
     directories: set[str] = set()
+    entry_count = 0
+    complete = True
 
-    def visit(directory: Path, relative_directory: PurePosixPath | None) -> None:
+    def visit(
+        directory_fd: int,
+        relative_directory: PurePosixPath | None,
+        depth: int,
+    ) -> None:
+        nonlocal complete, entry_count
+        before_directory = os.fstat(directory_fd)
         try:
-            with os.scandir(directory) as iterator:
+            with os.scandir(directory_fd) as iterator:
                 entries = sorted(iterator, key=lambda entry: entry.name)
         except OSError as exc:
             label = "." if relative_directory is None else relative_directory.as_posix()
             _error(errors, "PACK_SCAN", f"cannot inspect {label}: {exc}")
+            complete = False
             return
 
         for entry in entries:
+            entry_count += 1
+            if entry_count > MAX_TREE_ENTRIES:
+                _error(
+                    errors,
+                    "TREE_ENTRY_LIMIT",
+                    f"evidence tree exceeds {MAX_TREE_ENTRIES} entries",
+                )
+                complete = False
+                break
             relative = (
                 PurePosixPath(entry.name)
                 if relative_directory is None
                 else relative_directory / entry.name
             )
             label = relative.as_posix()
+            entry_depth = depth + 1
+            if entry_depth > MAX_TREE_DEPTH:
+                _error(
+                    errors,
+                    "TREE_DEPTH_LIMIT",
+                    f"evidence tree entry exceeds depth {MAX_TREE_DEPTH}: {label}",
+                )
+                complete = False
+                continue
             try:
-                if entry.is_symlink():
+                before = os.stat(
+                    entry.name, dir_fd=directory_fd, follow_symlinks=False
+                )
+                if stat.S_ISLNK(before.st_mode):
                     _error(errors, "SYMLINK", f"symlink is forbidden: {label}")
-                elif entry.is_dir(follow_symlinks=False):
+                elif stat.S_ISDIR(before.st_mode):
                     directories.add(label)
-                    visit(Path(entry.path), relative)
-                elif entry.is_file(follow_symlinks=False):
+                    flags = (
+                        os.O_RDONLY
+                        | getattr(os, "O_DIRECTORY", 0)
+                        | getattr(os, "O_NOFOLLOW", 0)
+                    )
+                    child_fd = os.open(entry.name, flags, dir_fd=directory_fd)
+                    try:
+                        if _stat_identity(os.fstat(child_fd)) != _stat_identity(before):
+                            _error(
+                                errors,
+                                "TREE_MUTATION",
+                                f"directory changed while opening: {label}",
+                            )
+                            complete = False
+                        else:
+                            visit(child_fd, relative, entry_depth)
+                    finally:
+                        os.close(child_fd)
+                    after = os.stat(
+                        entry.name, dir_fd=directory_fd, follow_symlinks=False
+                    )
+                    if _stat_identity(after) != _stat_identity(before):
+                        _error(
+                            errors,
+                            "TREE_MUTATION",
+                            f"directory changed during inventory: {label}",
+                        )
+                        complete = False
+                elif stat.S_ISREG(before.st_mode):
                     files.add(label)
                 else:
                     _error(errors, "UNSUPPORTED_ENTRY", f"not a regular file: {label}")
             except OSError as exc:
                 _error(errors, "PACK_SCAN", f"cannot inspect {label}: {exc}")
+                complete = False
 
-    visit(pack_root, None)
-    return files, directories
+        after_directory = os.fstat(directory_fd)
+        if _stat_identity(after_directory) != _stat_identity(before_directory):
+            label = "." if relative_directory is None else relative_directory.as_posix()
+            _error(errors, "TREE_MUTATION", f"directory changed during inventory: {label}")
+            complete = False
+
+    visit(root_fd, None, 0)
+    return files, directories, complete
 
 
 def _parse_manifest(
@@ -492,56 +912,85 @@ def _validate_source(value: object, errors: list[str]) -> None:
         )
     tools = source.get("tools")
     if not isinstance(tools, dict) or not all(
-        isinstance(key, str) and isinstance(item, str) for key, item in tools.items()
+        _is_nonempty_string(key) and _is_nonempty_string(item)
+        for key, item in tools.items()
     ):
         _error(errors, "SOURCE_TOOLS", "source tools must map strings to strings")
 
 
 def _validate_declared_file(
-    pack_root: Path,
+    root_fd: int,
     relative_path: PurePosixPath,
     record: dict[str, object],
     errors: list[str],
+    cache: dict[tuple[int, int, int, int, int], _FileSnapshot],
+    path_cache: dict[str, _FileSnapshot | None],
     code_prefix: str,
     subject: str,
-) -> Path | None:
+) -> _FileSnapshot | None:
     label = relative_path.as_posix()
-    if _has_symlink_component(pack_root, relative_path):
+    if label in path_cache:
+        snapshot = path_cache[label]
+    else:
+        snapshot = _read_declared_snapshot(
+            root_fd, relative_path, errors, cache, code_prefix, subject
+        )
+        path_cache[label] = snapshot
+    if snapshot is None:
         return None
-    path = pack_root.joinpath(*relative_path.parts)
-    if not path.exists():
-        _error(errors, f"{code_prefix}_MISSING", f"{subject} is missing: {label}")
-        return None
-    if not path.is_file():
+    if _is_int(record.get("bytes")) and record["bytes"] != snapshot.byte_count:
+        _error(errors, f"{code_prefix}_BYTES", f"{subject} byte count does not match disk")
+    expected_sha = record.get("sha256")
+    if (
+        isinstance(expected_sha, str)
+        and _SHA256_PATTERN.fullmatch(expected_sha)
+        and expected_sha != snapshot.sha256
+    ):
+        _error(errors, f"{code_prefix}_HASH", f"{subject} SHA-256 does not match disk")
+    return snapshot
+
+
+def _declared_resources_within_budget(
+    manifest: dict[str, object], errors: list[str]
+) -> bool:
+    frames = manifest.get("frames")
+    if isinstance(frames, list) and len(frames) > MAX_FRAMES:
+        _error(errors, "FRAME_LIMIT", f"frames exceeds {MAX_FRAMES} entries")
+        return False
+
+    declared_sizes: dict[str, int] = {}
+    records: list[tuple[object, str]] = []
+    if isinstance(frames, list):
+        records.extend((frame, "frames") for frame in frames)
+    transcript = manifest.get("transcript")
+    if transcript is not None:
+        records.append((transcript, "transcript"))
+    for record, category in records:
+        if not isinstance(record, dict):
+            continue
+        relative_path = _safe_evidence_path(record.get("file"), category)
+        byte_count = record.get("bytes")
+        if relative_path is None or not _is_int(byte_count) or byte_count < 0:
+            continue
+        label = relative_path.as_posix()
+        declared_sizes[label] = max(byte_count, declared_sizes.get(label, 0))
+    if sum(declared_sizes.values()) > MAX_DECLARED_TOTAL_BYTES:
         _error(
             errors,
-            f"{code_prefix}_NOT_FILE",
-            f"{subject} is not a regular file: {label}",
+            "DECLARED_BYTES_LIMIT",
+            f"declared files exceed {MAX_DECLARED_TOTAL_BYTES} bytes",
         )
-        return None
-    try:
-        actual_bytes = path.stat().st_size
-        if _is_int(record.get("bytes")) and record["bytes"] != actual_bytes:
-            _error(
-                errors, f"{code_prefix}_BYTES", f"{subject} byte count does not match disk"
-            )
-        expected_sha = record.get("sha256")
-        if (
-            isinstance(expected_sha, str)
-            and _SHA256_PATTERN.fullmatch(expected_sha)
-            and sha256_file(path) != expected_sha
-        ):
-            _error(
-                errors, f"{code_prefix}_HASH", f"{subject} SHA-256 does not match disk"
-            )
-    except OSError as exc:
-        _error(errors, f"{code_prefix}_READ", f"cannot inspect {subject}: {exc}")
-        return None
-    return path
+        return False
+    return True
 
 
 def _validate_frames(
-    value: object, pack_root: Path, errors: list[str]
+    value: object,
+    root_fd: int,
+    errors: list[str],
+    cache: dict[tuple[int, int, int, int, int], _FileSnapshot],
+    path_cache: dict[str, _FileSnapshot | None],
+    check_files: bool,
 ) -> tuple[int, set[str]]:
     if not isinstance(value, list):
         _error(errors, "FRAMES_TYPE", "frames must be a list")
@@ -549,8 +998,8 @@ def _validate_frames(
     frame_count = len(value)
     if not value:
         _error(errors, "FRAMES_EMPTY", "frames must contain at least one frame")
-    if frame_count > 999:
-        _error(errors, "FRAME_ID", "v1 packs support at most 999 frame IDs")
+    if frame_count > MAX_FRAMES:
+        return frame_count, set()
 
     declared: set[str] = set()
     previous_timestamp: int | None = None
@@ -616,33 +1065,40 @@ def _validate_frames(
         if not isinstance(digest, str) or _SHA256_PATTERN.fullmatch(digest) is None:
             _error(errors, "FRAME_SHA256", f"frame {index} sha256 is invalid")
 
-        if relative_path is not None:
-            path = _validate_declared_file(
-                pack_root, relative_path, frame, errors, "FRAME", f"frame {index}"
+        if relative_path is not None and check_files:
+            snapshot = _validate_declared_file(
+                root_fd,
+                relative_path,
+                frame,
+                errors,
+                cache,
+                path_cache,
+                "FRAME",
+                f"frame {index}",
             )
-            if path is not None:
-                try:
-                    dimensions = read_png_dimensions(path)
-                except (OSError, ValueError) as exc:
-                    _error(
-                        errors,
-                        "FRAME_PNG",
-                        f"frame {index} is not a readable PNG: {exc}",
-                    )
-                else:
-                    expected = (frame.get("width"), frame.get("height"))
-                    if all(_is_int(item) for item in expected) and dimensions != expected:
-                        _error(
-                            errors,
-                            "FRAME_DIMENSIONS",
-                            f"frame {index} dimensions do not match disk",
-                        )
+            expected = (frame.get("width"), frame.get("height"))
+            if (
+                snapshot is not None
+                and snapshot.png_dimensions is not None
+                and all(_is_int(item) for item in expected)
+                and snapshot.png_dimensions != expected
+            ):
+                _error(
+                    errors,
+                    "FRAME_DIMENSIONS",
+                    f"frame {index} dimensions do not match disk",
+                )
 
     return frame_count, declared
 
 
 def _validate_transcript(
-    value: object, pack_root: Path, errors: list[str]
+    value: object,
+    root_fd: int,
+    errors: list[str],
+    cache: dict[tuple[int, int, int, int, int], _FileSnapshot],
+    path_cache: dict[str, _FileSnapshot | None],
+    check_files: bool,
 ) -> set[str]:
     if value is None:
         return set()
@@ -673,9 +1129,17 @@ def _validate_transcript(
     if relative_path is None:
         return set()
     label = relative_path.as_posix()
-    _validate_declared_file(
-        pack_root, relative_path, transcript, errors, "TRANSCRIPT", "transcript"
-    )
+    if check_files:
+        _validate_declared_file(
+            root_fd,
+            relative_path,
+            transcript,
+            errors,
+            cache,
+            path_cache,
+            "TRANSCRIPT",
+            "transcript",
+        )
     return {label}
 
 
@@ -696,7 +1160,7 @@ def _validate_verification(value: object, errors: list[str]) -> None:
 
 
 def _validate_manifest(
-    manifest: object, pack_root: Path, errors: list[str]
+    manifest: object, root_fd: int, errors: list[str]
 ) -> tuple[int, set[str], set[str]]:
     if not isinstance(manifest, dict):
         _error(errors, "MANIFEST_TYPE", "manifest root must be an object")
@@ -712,11 +1176,19 @@ def _validate_manifest(
 
     _validate_source(manifest.get("source"), errors)
     _validate_requested_interval(manifest.get("requested_interval"), errors)
+    check_files = _declared_resources_within_budget(manifest, errors)
+    cache: dict[tuple[int, int, int, int, int], _FileSnapshot] = {}
+    path_cache: dict[str, _FileSnapshot | None] = {}
     frame_count, frame_files = _validate_frames(
-        manifest.get("frames"), pack_root, errors
+        manifest.get("frames"), root_fd, errors, cache, path_cache, check_files
     )
     transcript_files = _validate_transcript(
-        manifest.get("transcript"), pack_root, errors
+        manifest.get("transcript"),
+        root_fd,
+        errors,
+        cache,
+        path_cache,
+        check_files,
     )
     _validate_verification(manifest.get("verification"), errors)
 
@@ -733,6 +1205,7 @@ def verify_pack(pack_root: Path) -> VerificationReport:
     errors: list[str] = []
     manifest_digest: str | None = None
     frame_count = 0
+    root_fd: int | None = None
 
     try:
         if root.is_symlink():
@@ -741,22 +1214,21 @@ def verify_pack(pack_root: Path) -> VerificationReport:
         if not root.exists() or not root.is_dir():
             _error(errors, "PACK_ROOT", "pack root is missing or is not a directory")
             return VerificationReport(False, tuple(errors), 0, None)
-
-        files, directories = _scan_tree(root, errors)
-        manifest_path = root / "manifest.json"
-        if manifest_path.is_symlink():
-            _error(errors, "MANIFEST_SYMLINK", "manifest.json must not be a symlink")
-            return VerificationReport(False, tuple(errors), 0, None)
-        if "manifest.json" not in files:
-            _error(errors, "MANIFEST_MISSING", "manifest.json is missing")
-            return VerificationReport(False, tuple(errors), 0, None)
-
         try:
-            payload = manifest_path.read_bytes()
-            manifest_digest = sha256(payload).hexdigest()
-        except OSError as exc:
-            _error(errors, "MANIFEST_READ", f"cannot read manifest.json: {exc}")
+            root_fd = _open_pack_root(root)
+        except ValueError as exc:
+            _error(errors, "PACK_ROOT", str(exc))
             return VerificationReport(False, tuple(errors), 0, None)
+
+        root_identity = _stat_identity(os.fstat(root_fd))
+        files, directories, tree_complete = _scan_tree(root_fd, errors)
+        if not tree_complete:
+            return VerificationReport(False, tuple(errors), 0, None)
+
+        manifest_read = _read_manifest_bytes(root_fd, errors)
+        if manifest_read is None:
+            return VerificationReport(False, tuple(errors), 0, None)
+        payload, manifest_digest = manifest_read
 
         manifest, parsed = _parse_manifest(payload, errors)
         if not parsed:
@@ -764,7 +1236,7 @@ def verify_pack(pack_root: Path) -> VerificationReport:
             allowed_directories: set[str] = set()
         else:
             frame_count, declared_files, allowed_directories = _validate_manifest(
-                manifest, root, errors
+                manifest, root_fd, errors
             )
 
         for extra_file in sorted(files - declared_files):
@@ -775,7 +1247,12 @@ def verify_pack(pack_root: Path) -> VerificationReport:
                 "UNDECLARED_DIRECTORY",
                 f"undeclared directory: {extra_directory}",
             )
+        if _stat_identity(os.fstat(root_fd)) != root_identity:
+            _error(errors, "TREE_MUTATION", "pack root changed during verification")
     except Exception as exc:  # Verification is deliberately fail-closed and non-throwing.
         _error(errors, "VERIFICATION_INTERNAL", f"verification could not complete: {exc}")
+    finally:
+        if root_fd is not None:
+            os.close(root_fd)
 
     return VerificationReport(not errors, tuple(errors), frame_count, manifest_digest)

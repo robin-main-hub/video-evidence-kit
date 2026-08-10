@@ -1,8 +1,10 @@
 import copy
 import hashlib
 import json
+import multiprocessing
 import os
 import re
+import stat
 import struct
 import zlib
 from collections.abc import Callable
@@ -10,6 +12,7 @@ from pathlib import Path
 
 import pytest
 
+import video_evidence.manifest as manifest_module
 from video_evidence.manifest import (
     VerificationReport,
     build_manifest,
@@ -21,6 +24,26 @@ from video_evidence.manifest import (
 SCHEMA_PATH = (
     Path(__file__).parents[1] / "docs" / "schemas" / "manifest-v1.schema.json"
 )
+LOCATOR_CASES = [
+    ("synthetic-fixtures", True),
+    ("relative/video file.mp4", True),
+    ("https://example.com/watch?v=1", True),
+    (" synthetic-fixtures", False),
+    ("synthetic-fixtures ", False),
+    ("synthetic\nfixtures", False),
+    ("synthetic\x7ffixtures", False),
+    ("   ", False),
+]
+TEXT_CASES = [
+    ("generated-test-fixtures", True),
+    ("generated test fixtures", True),
+    ("", False),
+    ("   ", False),
+    (" padded", False),
+    ("padded ", False),
+    ("line\nbreak", False),
+    ("delete\x7fcharacter", False),
+]
 
 
 def _png_chunk(chunk_type: bytes, data: bytes) -> bytes:
@@ -93,6 +116,25 @@ def _make_pack(
         transcript,
     )
     return pack_root, manifest
+
+
+def _make_unsealed_pack(tmp_path: Path) -> Path:
+    pack_root = tmp_path / "pack"
+    _write_png(pack_root / "frames" / "only.png", 2, 3, channel=17)
+    return pack_root
+
+
+def _build_manifest_worker(pack_root: str, result_queue: object) -> None:
+    try:
+        build_manifest(
+            Path(pack_root),
+            _metadata(),
+            [{"path": "frames/only.png", "timestamp_ms": 1_000}],
+        )
+    except Exception as exc:
+        result_queue.put(("error", type(exc).__name__, str(exc)))
+    else:
+        result_queue.put(("ok", "", ""))
 
 
 def _write_manifest(pack_root: Path, manifest: object) -> None:
@@ -243,11 +285,99 @@ def test_build_manifest_never_serializes_unrecognized_metadata_paths(
     assert "/Users/" not in serialized
 
 
+@pytest.mark.parametrize(("locator", "valid"), LOCATOR_CASES)
+def test_build_manifest_source_locator_matches_shared_string_policy(
+    tmp_path: Path, locator: str, valid: bool
+) -> None:
+    pack_root = _make_unsealed_pack(tmp_path)
+    metadata = _metadata()
+    metadata["source"] = {**metadata["source"], "locator": locator}
+
+    if valid:
+        manifest = build_manifest(
+            pack_root,
+            metadata,
+            [{"path": "frames/only.png", "timestamp_ms": 1_000}],
+        )
+        assert manifest["source"]["locator"] == locator
+    else:
+        with pytest.raises(ValueError, match="locator"):
+            build_manifest(
+                pack_root,
+                metadata,
+                [{"path": "frames/only.png", "timestamp_ms": 1_000}],
+            )
+
+
+@pytest.mark.parametrize("field", ["acquisition_method", "transcript_format"])
+@pytest.mark.parametrize(("value", "valid"), TEXT_CASES)
+def test_build_manifest_text_fields_match_shared_string_policy(
+    tmp_path: Path, field: str, value: str, valid: bool
+) -> None:
+    pack_root = _make_unsealed_pack(tmp_path)
+    metadata = _metadata()
+    transcript = None
+    if field == "acquisition_method":
+        metadata["source"] = {
+            **metadata["source"],
+            "acquisition_method": value,
+        }
+    else:
+        transcript_path = pack_root / "transcript" / "captions.txt"
+        transcript_path.parent.mkdir()
+        transcript_path.write_text("captions\n", encoding="utf-8")
+        transcript = {"path": "transcript/captions.txt", "format": value}
+
+    operation = lambda: build_manifest(
+        pack_root,
+        metadata,
+        [{"path": "frames/only.png", "timestamp_ms": 1_000}],
+        transcript,
+    )
+    if valid:
+        operation()
+    else:
+        with pytest.raises(ValueError, match="nonempty"):
+            operation()
+
+
+@pytest.mark.parametrize(
+    ("tools", "valid"),
+    [
+        ({"ffmpeg": "8.0"}, True),
+        ({" ffmpeg": "8.0"}, False),
+        ({"ffmpeg ": "8.0"}, False),
+        ({"ffmpeg": " 8.0"}, False),
+        ({"ffmpeg": "8.0\n"}, False),
+        ({"": "8.0"}, False),
+        ({"ffmpeg": ""}, False),
+    ],
+)
+def test_build_manifest_tool_strings_follow_trimmed_control_free_policy(
+    tmp_path: Path, tools: dict[str, str], valid: bool
+) -> None:
+    pack_root = _make_unsealed_pack(tmp_path)
+    metadata = _metadata()
+    metadata["source"] = {**metadata["source"], "tools": tools}
+
+    operation = lambda: build_manifest(
+        pack_root,
+        metadata,
+        [{"path": "frames/only.png", "timestamp_ms": 1_000}],
+    )
+    if valid:
+        operation()
+    else:
+        with pytest.raises(ValueError, match="tools"):
+            operation()
+
+
 def test_build_manifest_is_deterministic_and_writes_canonical_utf8_json(
     tmp_path: Path,
 ) -> None:
     pack_root, manifest = _make_pack(tmp_path)
     first_bytes = (pack_root / "manifest.json").read_bytes()
+    (pack_root / "manifest.json").unlink()
 
     rebuilt = build_manifest(
         pack_root,
@@ -270,6 +400,146 @@ def test_build_manifest_is_deterministic_and_writes_canonical_utf8_json(
     assert first_bytes.endswith(b"\n") and not first_bytes.endswith(b"\n\n")
 
 
+@pytest.mark.parametrize("existing_kind", ["regular", "symlink", "hardlink", "fifo"])
+def test_build_manifest_rejects_every_existing_manifest_node_without_blocking(
+    tmp_path: Path, existing_kind: str
+) -> None:
+    pack_root = _make_unsealed_pack(tmp_path)
+    manifest_path = pack_root / "manifest.json"
+    external = tmp_path / "external-target"
+    sentinel = b"external sentinel\n"
+    external.write_bytes(sentinel)
+    if existing_kind == "regular":
+        manifest_path.write_bytes(b"existing manifest\n")
+    elif existing_kind == "symlink":
+        os.symlink(external, manifest_path)
+    elif existing_kind == "hardlink":
+        os.link(external, manifest_path)
+    else:
+        os.mkfifo(manifest_path)
+
+    context = multiprocessing.get_context("fork")
+    result_queue = context.Queue()
+    process = context.Process(
+        target=_build_manifest_worker, args=(str(pack_root), result_queue)
+    )
+    process.start()
+    process.join(timeout=1)
+    if process.is_alive():
+        process.terminate()
+        process.join(timeout=1)
+        pytest.fail("build_manifest blocked on an existing manifest node")
+
+    status, _, message = result_queue.get(timeout=1)
+    result_queue.close()
+    assert status == "error", message
+    assert "manifest.json already exists" in message
+    assert external.read_bytes() == sentinel
+    assert not list(pack_root.glob(".manifest.json.*.tmp"))
+
+
+@pytest.mark.parametrize("dangling", [False, True])
+def test_build_manifest_rejects_pack_root_symlink(
+    tmp_path: Path, dangling: bool
+) -> None:
+    target_parent = tmp_path / "target"
+    target = target_parent / "pack"
+    if not dangling:
+        target = _make_unsealed_pack(target_parent)
+    linked_root = tmp_path / "linked-pack"
+    os.symlink(target, linked_root, target_is_directory=True)
+
+    with pytest.raises(ValueError, match="pack root must not be a symlink"):
+        build_manifest(
+            linked_root,
+            _metadata(),
+            [{"path": "frames/only.png", "timestamp_ms": 1_000}],
+        )
+
+    assert not (target / "manifest.json").exists()
+
+
+def test_build_manifest_uses_short_write_loop_fsync_replace_and_private_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pack_root = _make_unsealed_pack(tmp_path)
+    real_write = os.write
+    real_fsync = os.fsync
+    real_replace = os.replace
+    write_calls: list[int] = []
+    fsync_calls: list[int] = []
+    replace_calls: list[tuple[object, object]] = []
+
+    def short_write(file_descriptor: int, data: object) -> int:
+        write_calls.append(len(data))
+        return real_write(file_descriptor, data[:7])
+
+    def tracked_fsync(file_descriptor: int) -> None:
+        fsync_calls.append(file_descriptor)
+        real_fsync(file_descriptor)
+
+    def tracked_replace(source: object, destination: object, **kwargs: object) -> None:
+        replace_calls.append((source, destination))
+        real_replace(source, destination, **kwargs)
+
+    monkeypatch.setattr(os, "write", short_write)
+    monkeypatch.setattr(os, "fsync", tracked_fsync)
+    monkeypatch.setattr(os, "replace", tracked_replace)
+
+    build_manifest(
+        pack_root,
+        _metadata(),
+        [{"path": "frames/only.png", "timestamp_ms": 1_000}],
+    )
+
+    manifest_path = pack_root / "manifest.json"
+    assert len(write_calls) > 1
+    assert len(fsync_calls) >= 2
+    assert replace_calls
+    assert stat.S_IMODE(manifest_path.stat().st_mode) == 0o600
+    assert not list(pack_root.glob(".manifest.json.*.tmp"))
+
+
+def test_build_manifest_cleans_temporary_file_when_atomic_replace_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pack_root = _make_unsealed_pack(tmp_path)
+
+    def fail_replace(*args: object, **kwargs: object) -> None:
+        raise OSError("synthetic replace failure")
+
+    monkeypatch.setattr(os, "replace", fail_replace)
+
+    with pytest.raises(OSError, match="synthetic replace failure"):
+        build_manifest(
+            pack_root,
+            _metadata(),
+            [{"path": "frames/only.png", "timestamp_ms": 1_000}],
+        )
+
+    assert not (pack_root / "manifest.json").exists()
+    assert not list(pack_root.glob(".manifest.json.*.tmp"))
+
+
+def test_build_manifest_removes_verified_manifest_when_pack_verification_fails(
+    tmp_path: Path,
+) -> None:
+    pack_root = _make_unsealed_pack(tmp_path)
+    extra_path = pack_root / "undeclared-extra.txt"
+    extra_path.write_text("extra\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="UNDECLARED_FILE"):
+        build_manifest(
+            pack_root,
+            _metadata(),
+            [{"path": "frames/only.png", "timestamp_ms": 1_000}],
+        )
+
+    assert extra_path.read_text(encoding="utf-8") == "extra\n"
+    assert not (pack_root / "manifest.json").exists()
+    assert not list(pack_root.glob(".manifest.json.*.tmp"))
+
+
 def test_verify_pack_rejects_noncanonical_manifest_bytes(tmp_path: Path) -> None:
     pack_root, manifest = _make_pack(tmp_path)
     (pack_root / "manifest.json").write_text(
@@ -277,6 +547,214 @@ def test_verify_pack_rejects_noncanonical_manifest_bytes(tmp_path: Path) -> None
     )
 
     _assert_error(verify_pack(pack_root), "MANIFEST_CANONICAL")
+
+
+def test_manifest_resource_budget_constants_are_public_and_fixed() -> None:
+    assert manifest_module.MAX_MANIFEST_BYTES == 1024 * 1024
+    assert manifest_module.MAX_TREE_ENTRIES == 4096
+    assert manifest_module.MAX_TREE_DEPTH == 4
+    assert manifest_module.MAX_ERRORS == 100
+    assert manifest_module.MAX_DECLARED_TOTAL_BYTES == 1024 * 1024 * 1024
+    assert manifest_module.MAX_FRAMES == 999
+
+
+def test_verify_pack_rejects_manifest_over_size_budget(tmp_path: Path) -> None:
+    pack_root, _ = _make_pack(tmp_path)
+    (pack_root / "manifest.json").write_bytes(
+        b" " * (manifest_module.MAX_MANIFEST_BYTES + 1)
+    )
+
+    report = verify_pack(pack_root)
+
+    _assert_error(report, "MANIFEST_TOO_LARGE")
+    assert report.manifest_sha256 is None
+
+
+def test_verify_pack_rejects_tree_entry_budget_before_declared_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pack_root, _ = _make_pack(tmp_path)
+    monkeypatch.setattr(manifest_module, "MAX_TREE_ENTRIES", 4)
+    (pack_root / "extra.txt").write_text("extra", encoding="utf-8")
+
+    def forbid_declared_read(*args: object, **kwargs: object) -> object:
+        raise AssertionError("declared file read ran after the tree budget failed")
+
+    monkeypatch.setattr(
+        manifest_module, "_read_declared_snapshot", forbid_declared_read
+    )
+
+    report = verify_pack(pack_root)
+
+    _assert_error(report, "TREE_ENTRY_LIMIT")
+    assert not any(error.startswith("VERIFICATION_INTERNAL:") for error in report.errors)
+
+
+def test_verify_pack_rejects_tree_depth_budget(tmp_path: Path) -> None:
+    pack_root, _ = _make_pack(tmp_path)
+    deep_file = pack_root / "extra" / "one" / "two" / "three" / "too-deep.txt"
+    deep_file.parent.mkdir(parents=True)
+    deep_file.write_text("extra", encoding="utf-8")
+
+    _assert_error(verify_pack(pack_root), "TREE_DEPTH_LIMIT")
+
+
+def test_verify_pack_caps_accumulated_errors(tmp_path: Path) -> None:
+    pack_root, _ = _make_pack(tmp_path)
+
+    def mutate(manifest: dict[str, object]) -> None:
+        invalid = copy.deepcopy(manifest["frames"][0])
+        invalid.update(
+            id="bad",
+            timestamp_ms=-1,
+            timestamp=1,
+            file="bad",
+            width=0,
+            height=0,
+            bytes=-1,
+            sha256="bad",
+            unexpected=True,
+        )
+        manifest["frames"] = [copy.deepcopy(invalid) for _ in range(30)]
+
+    _mutate_manifest(pack_root, mutate)
+
+    report = verify_pack(pack_root)
+
+    assert not report.ok
+    assert len(report.errors) == manifest_module.MAX_ERRORS
+
+
+def test_verify_pack_rejects_declared_byte_budget_before_file_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pack_root, _ = _make_pack(tmp_path)
+
+    def mutate(manifest: dict[str, object]) -> None:
+        manifest["frames"][0]["bytes"] = (
+            manifest_module.MAX_DECLARED_TOTAL_BYTES + 1
+        )
+
+    _mutate_manifest(pack_root, mutate)
+
+    def forbid_declared_read(*args: object, **kwargs: object) -> object:
+        raise AssertionError("declared file read ran after the byte budget failed")
+
+    monkeypatch.setattr(
+        manifest_module, "_read_declared_snapshot", forbid_declared_read
+    )
+
+    report = verify_pack(pack_root)
+
+    _assert_error(report, "DECLARED_BYTES_LIMIT")
+    assert not any(error.startswith("VERIFICATION_INTERNAL:") for error in report.errors)
+
+
+def test_verify_pack_rejects_frame_limit_before_file_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pack_root, _ = _make_pack(tmp_path)
+
+    def mutate(manifest: dict[str, object]) -> None:
+        frame = manifest["frames"][0]
+        manifest["frames"] = [copy.deepcopy(frame) for _ in range(1000)]
+
+    _mutate_manifest(pack_root, mutate)
+
+    def forbid_declared_read(*args: object, **kwargs: object) -> object:
+        raise AssertionError("declared file read ran after the frame limit failed")
+
+    monkeypatch.setattr(
+        manifest_module, "_read_declared_snapshot", forbid_declared_read
+    )
+
+    report = verify_pack(pack_root)
+
+    _assert_error(report, "FRAME_LIMIT")
+    assert not any(error.startswith("VERIFICATION_INTERNAL:") for error in report.errors)
+
+
+def test_verify_pack_caches_hardlinked_declared_file_by_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pack_root, _ = _make_pack(tmp_path)
+    first = pack_root / "frames" / "first.png"
+    second = pack_root / "frames" / "second.png"
+    second.unlink()
+    os.link(first, second)
+
+    def mutate(manifest: dict[str, object]) -> None:
+        for key in ("width", "height", "bytes", "sha256"):
+            manifest["frames"][1][key] = manifest["frames"][0][key]
+
+    _mutate_manifest(pack_root, mutate)
+    identity = (first.stat().st_dev, first.stat().st_ino)
+    real_read = os.read
+    declared_read_calls = 0
+
+    def counted_read(file_descriptor: int, size: int) -> bytes:
+        nonlocal declared_read_calls
+        opened = os.fstat(file_descriptor)
+        if (opened.st_dev, opened.st_ino) == identity:
+            declared_read_calls += 1
+        return real_read(file_descriptor, size)
+
+    monkeypatch.setattr(os, "read", counted_read)
+
+    report = verify_pack(pack_root)
+
+    assert report.ok, report.errors
+    assert declared_read_calls == 2
+
+
+def test_verify_pack_detects_tree_mutation_during_inventory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pack_root, _ = _make_pack(tmp_path)
+    root_stat = pack_root.stat()
+    root_identity = (root_stat.st_dev, root_stat.st_ino)
+    real_scandir = os.scandir
+    mutated = False
+
+    class MutatingScandir:
+        def __init__(self, path: object) -> None:
+            self._path = path
+            self._iterator = real_scandir(path)
+
+        def __enter__(self) -> "MutatingScandir":
+            self._iterator.__enter__()
+            return self
+
+        def __exit__(self, *args: object) -> object:
+            return self._iterator.__exit__(*args)
+
+        def __iter__(self) -> "MutatingScandir":
+            return self
+
+        def __next__(self) -> os.DirEntry[str]:
+            nonlocal mutated
+            try:
+                return next(self._iterator)
+            except StopIteration:
+                if not mutated:
+                    if isinstance(self._path, int):
+                        scanned = os.fstat(self._path)
+                        is_root = (scanned.st_dev, scanned.st_ino) == root_identity
+                    else:
+                        is_root = Path(self._path).samefile(pack_root)
+                    if is_root:
+                        (pack_root / "late-extra.txt").write_text(
+                            "late", encoding="utf-8"
+                        )
+                        mutated = True
+                raise
+
+    monkeypatch.setattr(os, "scandir", MutatingScandir)
+
+    report = verify_pack(pack_root)
+
+    assert mutated
+    _assert_error(report, "TREE_MUTATION")
 
 
 def test_verify_pack_detects_same_size_frame_content_tampering(tmp_path: Path) -> None:
@@ -374,6 +852,8 @@ def test_verify_pack_rejects_timestamp_string_mismatch(tmp_path: Path) -> None:
         "frames\\windows.png",
         "frames/./first.png",
         "frames//first.png",
+        "frames/ leading.png",
+        "frames/control\x01.png",
     ],
 )
 def test_verify_pack_rejects_unsafe_frame_paths(
@@ -411,6 +891,76 @@ def test_verify_pack_rejects_every_symlink(tmp_path: Path, dangling: bool) -> No
     os.symlink(target, link)
 
     _assert_error(verify_pack(pack_root), "SYMLINK")
+
+
+@pytest.mark.parametrize("declared_kind", ["frame", "transcript"])
+@pytest.mark.parametrize("dangling", [False, True])
+def test_verify_pack_reports_declared_symlink_immediately(
+    tmp_path: Path, declared_kind: str, dangling: bool
+) -> None:
+    pack_root, _ = _make_pack(
+        tmp_path, include_transcript=declared_kind == "transcript"
+    )
+    declared_path = (
+        pack_root / "frames" / "first.png"
+        if declared_kind == "frame"
+        else pack_root / "transcript" / "captions.txt"
+    )
+    target = tmp_path / f"{declared_kind}-target"
+    if dangling:
+        declared_path.unlink()
+    else:
+        declared_path.replace(target)
+    os.symlink(target, declared_path)
+
+    report = verify_pack(pack_root)
+
+    code = "FRAME_SYMLINK" if declared_kind == "frame" else "TRANSCRIPT_SYMLINK"
+    _assert_error(report, code)
+
+
+def test_verify_pack_reads_declared_files_once_without_path_helpers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pack_root, _ = _make_pack(tmp_path, include_transcript=True)
+
+    def forbid_reopen(*args: object, **kwargs: object) -> object:
+        raise AssertionError("declared file was reopened through a pathname helper")
+
+    monkeypatch.setattr(manifest_module, "sha256_file", forbid_reopen)
+    monkeypatch.setattr(manifest_module, "read_png_dimensions", forbid_reopen)
+
+    report = verify_pack(pack_root)
+
+    assert report.ok, report.errors
+
+
+def test_verify_pack_rejects_declared_file_mutation_during_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pack_root, _ = _make_pack(tmp_path)
+    frame_path = pack_root / "frames" / "first.png"
+    frame_stat = frame_path.stat()
+    frame_identity = (frame_stat.st_dev, frame_stat.st_ino)
+    real_read = os.read
+    mutated = False
+
+    def mutating_read(file_descriptor: int, size: int) -> bytes:
+        nonlocal mutated
+        opened = os.fstat(file_descriptor)
+        if not mutated and (opened.st_dev, opened.st_ino) == frame_identity:
+            content = bytearray(frame_path.read_bytes())
+            content[-1] ^= 1
+            frame_path.write_bytes(content)
+            mutated = True
+        return real_read(file_descriptor, size)
+
+    monkeypatch.setattr(os, "read", mutating_read)
+
+    report = verify_pack(pack_root)
+
+    assert mutated
+    _assert_error(report, "DECLARED_FILE_MUTATION")
 
 
 @pytest.mark.parametrize("dangling", [False, True])
@@ -634,6 +1184,8 @@ def test_manifest_schema_reflects_exact_v1_object_contract() -> None:
     transcript_object = schema["properties"]["transcript"]["oneOf"][1]
     assert transcript_object["additionalProperties"] is False
     assert schema["properties"]["verification"]["additionalProperties"] is False
+    assert "lexical JSON integers" in schema["$comment"]
+    assert "end_ms >= start_ms" in schema["$comment"]
 
     frame_pattern = schema["properties"]["frames"]["items"]["properties"]["file"]["pattern"]
     transcript_pattern = transcript_object["properties"]["file"]["pattern"]
@@ -641,5 +1193,21 @@ def test_manifest_schema_reflects_exact_v1_object_contract() -> None:
     assert not re.fullmatch(frame_pattern, "/tmp/F001.png")
     assert not re.fullmatch(frame_pattern, "frames/../F001.png")
     assert not re.fullmatch(frame_pattern, "frames/.png")
+    assert not re.fullmatch(frame_pattern, "frames/ leading.png")
+    assert not re.fullmatch(frame_pattern, "frames/control\x01.png")
     assert re.fullmatch(transcript_pattern, "transcript/captions.txt")
     assert not re.fullmatch(transcript_pattern, "transcript/../captions.txt")
+
+    locator_pattern = schema["properties"]["source"]["properties"]["locator"]["pattern"]
+    acquisition_pattern = schema["properties"]["source"]["properties"]["acquisition_method"]["pattern"]
+    format_pattern = transcript_object["properties"]["format"]["pattern"]
+    tools_schema = schema["properties"]["source"]["properties"]["tools"]
+    tool_key_pattern = tools_schema["propertyNames"]["pattern"]
+    tool_value_pattern = tools_schema["patternProperties"][".*"]["pattern"]
+    for value, valid in LOCATOR_CASES:
+        assert bool(re.fullmatch(locator_pattern, value)) is valid
+    for value, valid in TEXT_CASES:
+        assert bool(re.fullmatch(acquisition_pattern, value)) is valid
+        assert bool(re.fullmatch(format_pattern, value)) is valid
+        assert bool(re.fullmatch(tool_key_pattern, value)) is valid
+        assert bool(re.fullmatch(tool_value_pattern, value)) is valid

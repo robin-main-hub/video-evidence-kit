@@ -1,6 +1,7 @@
 {
   "$id": "https://schemas.example.invalid/video-evidence/manifest-v1.schema.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$comment": "Runtime verification requires lexical JSON integers without decimal or exponent notation and enforces requested_interval end_ms >= start_ms.",
   "additionalProperties": false,
   "properties": {
     "created_at": {
@@ -17,7 +18,7 @@
             "type": "integer"
           },
           "file": {
-            "pattern": "^frames/[^/\\\\]+\\.png$",
+            "pattern": "^frames/(?!\\s)(?![\\s\\S]*[\\u0000-\\u001F\\u007F])[^/\\\\]+\\.png$",
             "type": "string"
           },
           "height": {
@@ -100,25 +101,24 @@
       "properties": {
         "acquisition_method": {
           "minLength": 1,
+          "pattern": "^(?!\\s)(?![\\s\\S]*\\s$)(?![\\s\\S]*[\\u0000-\\u001F\\u007F])[\\s\\S]+$",
           "type": "string"
         },
         "locator": {
-          "allOf": [
-            {
-              "not": {
-                "pattern": "^(?:/|\\\\|[A-Za-z]:[\\\\/]|[Ff][Ii][Ll][Ee]:)"
-              }
-            }
-          ],
           "minLength": 1,
+          "pattern": "^(?!\\s)(?![\\s\\S]*\\s$)(?![\\s\\S]*[\\u0000-\\u001F\\u007F])(?!(?:/|\\\\|[A-Za-z]:[\\\\/]|[Ff][Ii][Ll][Ee]:))[\\s\\S]+$",
           "type": "string"
         },
         "tools": {
           "additionalProperties": false,
           "patternProperties": {
             ".*": {
+              "pattern": "^(?!\\s)(?![\\s\\S]*\\s$)(?![\\s\\S]*[\\u0000-\\u001F\\u007F])[\\s\\S]+$",
               "type": "string"
             }
+          },
+          "propertyNames": {
+            "pattern": "^(?!\\s)(?![\\s\\S]*\\s$)(?![\\s\\S]*[\\u0000-\\u001F\\u007F])[\\s\\S]+$"
           },
           "type": "object"
         },
@@ -151,11 +151,12 @@
               "type": "integer"
             },
             "file": {
-              "pattern": "^transcript/(?!\\.\\.?$)[^/\\\\]+$",
+              "pattern": "^transcript/(?!\\s)(?![\\s\\S]*\\s$)(?![\\s\\S]*[\\u0000-\\u001F\\u007F])(?!\\.\\.?$)[^/\\\\]+$",
               "type": "string"
             },
             "format": {
               "minLength": 1,
+              "pattern": "^(?!\\s)(?![\\s\\S]*\\s$)(?![\\s\\S]*[\\u0000-\\u001F\\u007F])[\\s\\S]+$",
               "type": "string"
             },
             "included": {
