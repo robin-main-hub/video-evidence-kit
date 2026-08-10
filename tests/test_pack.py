@@ -1055,7 +1055,7 @@ def test_quarantine_parent_fsync_failure_reports_failed_staging_location(
     assert "DURABILITY_UNCONFIRMED" in notes
 
 
-def test_post_promotion_verification_failure_preserves_final_pack(
+def test_post_promotion_verification_failure_quarantines_final_pack(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     frame = _single_input(tmp_path)
@@ -1076,7 +1076,50 @@ def test_post_promotion_verification_failure_preserves_final_pack(
     with pytest.raises(ValueError, match="INJECTED_FINAL") as caught:
         import_frames([frame], output, _metadata())
 
+    assert not os.path.lexists(output)
+    assert not os.path.lexists(staging)
+    assert failed.is_dir()
+    assert any("FINAL_QUARANTINED" in note for note in caught.value.__notes__)
+
+
+def test_post_promotion_quarantine_failure_reports_residual_final(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    frame = _single_input(tmp_path)
+    output = tmp_path / "sealed-pack"
+    staging, failed = _siblings(output)
+    real_verify = pack_module.verify_pack
+    real_rename = pack_module._rename_noreplace_at
+    verify_calls = 0
+    rename_calls = 0
+
+    def fail_second_verify(path: Path) -> VerificationReport:
+        nonlocal verify_calls
+        verify_calls += 1
+        if verify_calls == 2:
+            return VerificationReport(False, ("INJECTED_FINAL: failed",), 1, None)
+        return real_verify(path)
+
+    def fail_quarantine_rename(
+        parent_descriptor: int, source_name: str, destination_name: str
+    ) -> None:
+        nonlocal rename_calls
+        rename_calls += 1
+        if rename_calls == 2:
+            raise OSError("injected quarantine failure")
+        real_rename(parent_descriptor, source_name, destination_name)
+
+    monkeypatch.setattr(pack_module, "verify_pack", fail_second_verify)
+    monkeypatch.setattr(pack_module, "_rename_noreplace_at", fail_quarantine_rename)
+
+    with pytest.raises(
+        ValueError,
+        match="ACQUISITION_FAILED: final output could not be quarantined",
+    ) as caught:
+        import_frames([frame], output, _metadata())
+
     assert output.is_dir()
     assert not os.path.lexists(staging)
     assert not os.path.lexists(failed)
+    assert caught.value.__cause__ is not None
     assert any("FINAL_RETAINED" in note for note in caught.value.__notes__)

@@ -813,7 +813,28 @@ def _import_frames_fd(
         if mismatch_handled:
             pass
         elif promoted:
-            exc.add_note(f"FINAL_RETAINED: {_safe_label(output_name)}")
+            expected_final: os.stat_result | None = None
+            if final_descriptor is not None:
+                try:
+                    expected_final = os.fstat(final_descriptor)
+                except OSError:
+                    expected_final = None
+            quarantine_note = _quarantine_mismatched_final(
+                parent_descriptor,
+                output_name,
+                failed_name,
+                expected_final,
+                exc,
+            )
+            exc.add_note(quarantine_note)
+            if quarantine_note.startswith("FINAL_QUARANTINED:"):
+                promoted = False
+            else:
+                residual = ValueError(
+                    "ACQUISITION_FAILED: final output could not be quarantined"
+                )
+                residual.add_note(quarantine_note)
+                raise residual from exc
         elif staging_descriptor is not None:
             exc.add_note(
                 _quarantine_anchored_staging(
