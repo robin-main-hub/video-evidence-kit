@@ -1,0 +1,4 @@
+interface:
+  display_name: "Video Evidence"
+  short_description: "Seal and hand off auditable video frame evidence"
+  default_prompt: "Use $video-evidence to create and verify a sealed frame evidence pack for another agent."
