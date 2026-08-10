@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "video-evidence-kit"
+version = "0.1.0"
+description = "Create sealed, provider-neutral video evidence packs."
+license = "MIT"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "build>=1"]
+mcp = ["mcp>=2,<3"]
+
+[project.scripts]
+video-evidence = "video_evidence.cli:main"
+video-evidence-mcp = "video_evidence.mcp_server:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

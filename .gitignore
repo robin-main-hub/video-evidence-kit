@@ -1,0 +1,60 @@
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Python caches and test artifacts
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Build products
+build/
+dist/
+*.egg-info/
+*.egg
+*.whl
+
+# Local evidence packs
+packs/
+
+# Real media
+*.mp4
+*.m4v
+*.mov
+*.mkv
+*.avi
+*.webm
+*.mpeg
+*.mpg
+*.wmv
+*.flv
+*.mts
+*.m2ts
+*.mp3
+*.m4a
+*.wav
+*.flac
+*.aac
+
+# Credentials and browser state
+cookies/
+cookies.txt
+*cookies*.txt
+*.cookies
+*.cookies.txt
+
+# Local audit outputs
+audit/
+audits/
+audit-output/
+audit-outputs/
+audit*.json
+audit*.jsonl
+audit*.md
+*.audit.json
+*.audit.jsonl
