@@ -43,6 +43,25 @@ _RFC3339 = re.compile(
     r"[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?"
     r"(?:Z|[+-][0-9]{2}:[0-9]{2})"
 )
+_SENSITIVE_VALUE_OPTIONS = frozenset(
+    {
+        "--acquisition-method",
+        "--agent-name",
+        "--created-at",
+        "--frame",
+        "--interval-end",
+        "--interval-start",
+        "--output",
+        "--pack-id",
+        "--source-locator",
+        "--source-type",
+        "--timestamp",
+        "--tool",
+        "--url",
+        "--video",
+    }
+)
+_COMPOSITE_SENSITIVE_OPTIONS = frozenset({"--frame", "--tool"})
 _Result = TypeVar("_Result")
 
 
@@ -142,11 +161,11 @@ def _invalid_input(message: str) -> NoReturn:
 
 
 def _parse_timestamp(value: str) -> int:
-    if _INTEGER_TIMESTAMP.fullmatch(value):
-        return int(value)
     try:
+        if _INTEGER_TIMESTAMP.fullmatch(value):
+            return int(value)
         return parse_timecode(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         _invalid_input("timestamp must be integer milliseconds or HH:MM:SS.mmm")
 
 
@@ -405,20 +424,29 @@ def _command_hint(argv: Sequence[str]) -> str:
 
 def _sensitive_values(argv: Sequence[str]) -> tuple[str, ...]:
     values: list[str] = []
-    redact_next = False
+    pending_option: str | None = None
+
+    def retain(option: str, private_value: str) -> None:
+        if not private_value:
+            return
+        values.append(private_value)
+        if option in _COMPOSITE_SENSITIVE_OPTIONS:
+            _, separator, nested_value = private_value.partition("=")
+            if separator and nested_value:
+                values.append(nested_value)
+
     for value in argv:
-        if redact_next:
-            values.append(value)
-            redact_next = False
+        if pending_option is not None:
+            retain(pending_option, value)
+            pending_option = None
             continue
-        if value in {
-            "--video",
-            "--output",
-            "--url",
-            "--source-locator",
-            "--frame",
-        }:
-            redact_next = True
+
+        option, separator, inline_value = value.partition("=")
+        if separator and option in _SENSITIVE_VALUE_OPTIONS:
+            retain(option, inline_value)
+            continue
+        if value in _SENSITIVE_VALUE_OPTIONS:
+            pending_option = value
             continue
         if "://" in value or os.path.isabs(value):
             values.append(value)
@@ -443,8 +471,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return exit_request.status
     except _ParserFailure:
         classified = classify_exception(
-            CliInputError("invalid command-line arguments"),
-            sensitive_values=_sensitive_values(raw_argv),
+            CliInputError("invalid command-line arguments")
         )
         _emit_error(command, classified, json_output)
         return classified.exit_code

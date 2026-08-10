@@ -814,6 +814,130 @@ def test_value_parsing_failures_are_invalid_input(
     assert payload["error"]["code"] == "INVALID_INPUT"
 
 
+def test_oversized_integer_timestamp_is_typed_invalid_input_not_internal_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    digit_limit = sys.get_int_max_str_digits()
+    oversized = "9" * max(10_000, digit_limit + 1)
+    called = False
+
+    def fake_pack_local(*_args: object, **_kwargs: object) -> Path:
+        nonlocal called
+        called = True
+        return tmp_path / "pack"
+
+    monkeypatch.setattr(cli, "pack_local", fake_pack_local)
+
+    assert cli.main(
+        [
+            "pack-local",
+            "--video",
+            os.fspath(tmp_path / "video.mp4"),
+            "--output",
+            os.fspath(tmp_path / "pack"),
+            "--timestamp",
+            oversized,
+            "--json",
+        ]
+    ) == 2
+
+    payload = _read_json_output(capsys)
+    assert payload["error"]["code"] == "INVALID_INPUT"
+    assert oversized not in payload["error"]["message"]
+    assert called is False
+
+
+@pytest.mark.parametrize("json_output", [False, True])
+def test_domain_errors_redact_inline_recognized_option_values_in_all_formats(
+    json_output: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    private_values = (
+        "inline-output-secret",
+        "inline-source-secret",
+        "inline-frame-secret.png",
+        "inline-tool-secret",
+        "inline-pack-secret",
+        "inline-method-secret",
+    )
+
+    def fail(*_args: object, **_kwargs: object) -> Path:
+        raise ValueError(
+            "ACQUISITION_FAILED: " + " ".join(private_values)
+        )
+
+    monkeypatch.setattr(cli, "import_frames", fail)
+    argv = [
+        "import-frames",
+        "--output=inline-output-secret",
+        "--pack-id=inline-pack-secret",
+        "--source-locator=inline-source-secret",
+        "--acquisition-method=inline-method-secret",
+        "--frame=1000=inline-frame-secret.png",
+        "--tool=extractor=inline-tool-secret",
+    ]
+    if json_output:
+        argv.append("--json")
+
+    assert cli.main(argv) == 6
+
+    captured = capsys.readouterr()
+    rendered = captured.out + captured.err
+    if json_output:
+        assert json.loads(captured.out)["error"]["code"] == "ACQUISITION_FAILED"
+        assert captured.err == ""
+    else:
+        assert captured.out == ""
+        assert captured.err.startswith("error: ACQUISITION_FAILED: ")
+    for value in private_values:
+        assert value not in rendered
+
+
+def test_sensitive_collection_supports_inline_and_separate_value_options() -> None:
+    argv = [
+        "pack-url",
+        "--output=inline-output",
+        "--video=inline-video",
+        "--url=https://private.invalid/watch?token=inline-url",
+        "--source-locator=inline-source",
+        "--frame=1000=inline-frame.png",
+        "--tool=extractor=inline-tool",
+        "--agent-name=inline-agent",
+        "--pack-id=inline-pack",
+        "--acquisition-method=inline-method",
+        "--created-at=2026-08-11T01:02:03Z",
+        "--interval-start=1000",
+        "--interval-end",
+        "2000",
+        "--timestamp",
+        "3000",
+    ]
+
+    sensitive = set(cli._sensitive_values(argv))
+
+    assert {
+        "inline-output",
+        "inline-video",
+        "https://private.invalid/watch?token=inline-url",
+        "inline-source",
+        "1000=inline-frame.png",
+        "inline-frame.png",
+        "extractor=inline-tool",
+        "inline-tool",
+        "inline-agent",
+        "inline-pack",
+        "inline-method",
+        "2026-08-11T01:02:03Z",
+        "1000",
+        "2000",
+        "3000",
+    }.issubset(sensitive)
+
+
 def test_existing_output_maps_to_output_exists_with_real_core(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],

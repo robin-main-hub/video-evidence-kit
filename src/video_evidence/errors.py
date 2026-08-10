@@ -17,46 +17,51 @@ ERROR_EXIT_CODES = {
     "VERIFICATION_FAILED": 7,
 }
 
-_CORE_MARKER_CODES = {
-    "OUTPUT_EXISTS": "OUTPUT_EXISTS",
-    "DEPENDENCY_MISSING": "DEPENDENCY_MISSING",
-    "NETWORK_DISABLED": "NETWORK_DISABLED",
-    "ACQUISITION_FAILED": "ACQUISITION_FAILED",
-    "VERIFICATION_FAILED": "VERIFICATION_FAILED",
-    "INVALID_CONFIGURATION": "ACQUISITION_FAILED",
-    "DNS_RESOLUTION_FAILED": "ACQUISITION_FAILED",
-    "NETWORK_DESTINATION_DENIED": "ACQUISITION_FAILED",
-    "UNSAFE_MEDIA_REFERENCE": "ACQUISITION_FAILED",
-    "INVALID_OUTPUT": "ACQUISITION_FAILED",
-    "INVALID_OUTPUT_PARENT": "ACQUISITION_FAILED",
-    "OUTPUT_PARENT_CHANGED": "ACQUISITION_FAILED",
-    "OUTPUT_PARENT_UNBOUND": "ACQUISITION_FAILED",
-    "DIRECTORY_OPEN_FAILED": "ACQUISITION_FAILED",
-    "DIRECTORY_RACE": "ACQUISITION_FAILED",
-    "COPY_FAILED": "ACQUISITION_FAILED",
-    "RENAME_FAILED": "ACQUISITION_FAILED",
-    "CLEANUP_RESIDUAL": "ACQUISITION_FAILED",
-    "PLATFORM_UNSAFE": "DEPENDENCY_MISSING",
-    "PACK_CHANGED": "VERIFICATION_FAILED",
-    "PACK_ROOT_REPLACED": "VERIFICATION_FAILED",
-    "FRAME_READ": "VERIFICATION_FAILED",
-    "STAGING_CREATE_RACE": "VERIFICATION_FAILED",
-    "STAGING_NAMESPACE_MISMATCH": "VERIFICATION_FAILED",
-    "PROMOTION_SOURCE_MISMATCH": "VERIFICATION_FAILED",
-    "STAGING_PRESERVED": "VERIFICATION_FAILED",
-    "STAGING_QUARANTINE_IDENTITY_MISMATCH": "VERIFICATION_FAILED",
-    "STAGING_QUARANTINED": "VERIFICATION_FAILED",
-    "STAGING_UNANCHORED": "VERIFICATION_FAILED",
-    "ANCHORED_STAGING": "VERIFICATION_FAILED",
-    "FINAL_NAMESPACE_MISSING": "VERIFICATION_FAILED",
-    "FINAL_RETAINED": "VERIFICATION_FAILED",
-    "FINAL_QUARANTINE_IDENTITY_MISMATCH": "VERIFICATION_FAILED",
-    "FINAL_QUARANTINED": "VERIFICATION_FAILED",
+_CORE_MARKER_RULES = {
+    "OUTPUT_EXISTS": ("OUTPUT_EXISTS", (ValueError, FileExistsError)),
+    "DEPENDENCY_MISSING": ("DEPENDENCY_MISSING", (ValueError,)),
+    "NETWORK_DISABLED": ("NETWORK_DISABLED", (ValueError,)),
+    "ACQUISITION_FAILED": ("ACQUISITION_FAILED", (ValueError,)),
+    "VERIFICATION_FAILED": ("VERIFICATION_FAILED", (ValueError,)),
+    "INVALID_CONFIGURATION": ("ACQUISITION_FAILED", (ValueError,)),
+    "DNS_RESOLUTION_FAILED": ("ACQUISITION_FAILED", (ValueError,)),
+    "NETWORK_DESTINATION_DENIED": ("ACQUISITION_FAILED", (ValueError,)),
+    "UNSAFE_MEDIA_REFERENCE": ("ACQUISITION_FAILED", (ValueError,)),
+    "INVALID_OUTPUT": ("ACQUISITION_FAILED", (ValueError,)),
+    "INVALID_OUTPUT_PARENT": ("ACQUISITION_FAILED", (ValueError,)),
+    "OUTPUT_PARENT_CHANGED": ("ACQUISITION_FAILED", (ValueError,)),
+    "OUTPUT_PARENT_UNBOUND": ("ACQUISITION_FAILED", (ValueError,)),
+    "DIRECTORY_OPEN_FAILED": ("ACQUISITION_FAILED", (ValueError,)),
+    "DIRECTORY_RACE": ("ACQUISITION_FAILED", (ValueError,)),
+    "COPY_FAILED": ("ACQUISITION_FAILED", (ValueError, OSError)),
+    "RENAME_FAILED": ("ACQUISITION_FAILED", (ValueError, OSError)),
+    "CLEANUP_RESIDUAL": ("ACQUISITION_FAILED", (ValueError, RuntimeError)),
+    "PLATFORM_UNSAFE": ("DEPENDENCY_MISSING", (ValueError, RuntimeError)),
+    "PACK_CHANGED": ("VERIFICATION_FAILED", (ValueError,)),
+    "PACK_ROOT_REPLACED": ("VERIFICATION_FAILED", (ValueError,)),
+    "FRAME_READ": ("VERIFICATION_FAILED", (ValueError,)),
+    "STAGING_CREATE_RACE": ("VERIFICATION_FAILED", (ValueError,)),
+    "STAGING_NAMESPACE_MISMATCH": ("VERIFICATION_FAILED", (ValueError,)),
+    "PROMOTION_SOURCE_MISMATCH": ("VERIFICATION_FAILED", (ValueError,)),
+    "STAGING_PRESERVED": ("VERIFICATION_FAILED", (ValueError,)),
+    "STAGING_QUARANTINE_IDENTITY_MISMATCH": (
+        "VERIFICATION_FAILED",
+        (ValueError,),
+    ),
+    "STAGING_QUARANTINED": ("VERIFICATION_FAILED", (ValueError,)),
+    "STAGING_UNANCHORED": ("VERIFICATION_FAILED", (ValueError,)),
+    "ANCHORED_STAGING": ("VERIFICATION_FAILED", (ValueError,)),
+    "FINAL_NAMESPACE_MISSING": ("VERIFICATION_FAILED", (ValueError,)),
+    "FINAL_RETAINED": ("VERIFICATION_FAILED", (ValueError,)),
+    "FINAL_QUARANTINE_IDENTITY_MISMATCH": (
+        "VERIFICATION_FAILED",
+        (ValueError,),
+    ),
+    "FINAL_QUARANTINED": ("VERIFICATION_FAILED", (ValueError,)),
 }
 _MARKER = re.compile(
     r"^(?P<marker>[A-Z][A-Z0-9_]*):(?:\s*(?P<detail>.*))?$"
 )
-_RUNTIME_MARKERS = frozenset({"PLATFORM_UNSAFE"})
 _LEGACY_VERIFICATION_LINES = frozenset(
     {
         "evidence pack verification failed:",
@@ -168,16 +173,14 @@ def classify_exception(
     elif isinstance(error, (ValueError, OSError, RuntimeError)):
         marker = _MARKER.fullmatch(first_line)
         marker_name = marker.group("marker") if marker is not None else None
-        runtime_marker_supported = not isinstance(error, RuntimeError) or (
-            marker_name in _RUNTIME_MARKERS
-        )
+        rule = _CORE_MARKER_RULES.get(marker_name) if marker_name is not None else None
         if (
             marker is not None
-            and marker_name in _CORE_MARKER_CODES
-            and runtime_marker_supported
+            and rule is not None
+            and isinstance(error, rule[1])
         ):
             assert marker_name is not None
-            code = _CORE_MARKER_CODES[marker_name]
+            code = rule[0]
             detail = marker.group("detail") or ""
         else:
             code = "INTERNAL_ERROR"

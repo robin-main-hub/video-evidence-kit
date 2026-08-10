@@ -97,6 +97,15 @@ def test_classifier_maps_runtime_platform_capability_marker_only() -> None:
     assert classified.exit_code == 4
 
 
+def test_classifier_accepts_actual_runtime_cleanup_residual_marker() -> None:
+    classified = classify_exception(
+        RuntimeError("CLEANUP_RESIDUAL: private publication cleanup failed")
+    )
+
+    assert classified.code == "ACQUISITION_FAILED"
+    assert classified.exit_code == 6
+
+
 @pytest.mark.parametrize(
     "error",
     [
