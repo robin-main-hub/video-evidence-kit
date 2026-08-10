@@ -765,8 +765,6 @@ def _extract_frames(
             "error",
             "-protocol_blacklist",
             _FFMPEG_PROTOCOL_BLACKLIST,
-            "-safe",
-            "1",
             "-i",
             source_reference,
             "-ss",

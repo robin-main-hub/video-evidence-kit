@@ -887,7 +887,7 @@ def test_pack_local_uses_held_fd_exact_ffmpeg_order_and_import_frames(
     for index, ((argv, kwargs), seek) in enumerate(
         zip(extraction_calls, seek_values, strict=True), start=1
     ):
-        assert argv[:10] == [
+        assert argv[:8] == [
             _FFMPEG,
             "-nostdin",
             "-hide_banner",
@@ -895,12 +895,11 @@ def test_pack_local_uses_held_fd_exact_ffmpeg_order_and_import_frames(
             "error",
             "-protocol_blacklist",
             "http,https,tcp,tls,udp,ftp,sftp,rtmp,rtsp,concat,subfile,crypto,data",
-            "-safe",
-            "1",
             "-i",
         ]
-        assert re.fullmatch(r"/(?:dev/fd|proc/self/fd)/[0-9]+", argv[10])
-        assert argv[11:-1] == [
+        assert "-safe" not in argv
+        assert re.fullmatch(r"/(?:dev/fd|proc/self/fd)/[0-9]+", argv[8])
+        assert argv[9:-1] == [
             "-ss",
             seek,
             "-frames:v",
@@ -911,7 +910,7 @@ def test_pack_local_uses_held_fd_exact_ffmpeg_order_and_import_frames(
         ]
         assert Path(argv[-1]).name == f"frame-{index:03d}-{[0, 1234, 61005][index - 1]:012d}.png"
         assert os.fspath(source) not in argv
-        passed_fd = int(Path(argv[10]).name)
+        passed_fd = int(Path(argv[8]).name)
         _assert_safe_subprocess_kwargs(kwargs, pass_fds=(passed_fd,))
 
     inputs = captured["inputs"]
