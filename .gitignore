@@ -6,6 +6,7 @@ env/
 # Python caches and test artifacts
 __pycache__/
 *.py[cod]
+.DS_Store
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
@@ -40,6 +41,16 @@ packs/
 *.wav
 *.flac
 *.aac
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.gif
+*.bmp
+*.tif
+*.tiff
+*.vtt
+*.srt
 
 # Environment and secret material
 .env
