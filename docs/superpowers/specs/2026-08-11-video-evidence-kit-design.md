@@ -1,0 +1,167 @@
+# Video Evidence Kit — Design
+
+**Status:** approved by user directive  
+**Date:** 2026-08-11  
+**Repository:** `robin-main-hub/video-evidence-kit` (private)
+
+## 1. Goal
+
+Build a durable, provider-neutral workflow that turns a video URL, local video, or an existing set of timestamped frames into a cryptographically sealed evidence pack. Agents that cannot directly watch a video receive only the prepared pack and a generated handoff prompt. Analysis claims remain separable from acquisition receipts and later audits.
+
+The first operational consumer is Antigravity, but no core schema or command is Antigravity-specific.
+
+## 2. Chosen Architecture
+
+The source of truth is a Python library and CLI. Two adapters sit above it:
+
+1. A Codex Skill explains the safe workflow and invokes the CLI.
+2. An optional stdio MCP server exposes the same deterministic operations to other clients.
+
+This avoids putting acquisition logic inside prompts or duplicating it in each agent integration. MCP is an adapter, not the authority.
+
+## 3. Alternatives Considered
+
+### Prompt-only workflow
+
+Fast to write, but cannot guarantee frame coverage, hashes, path safety, or repeatable output. Rejected as the long-term architecture.
+
+### MCP-first service
+
+Convenient for multiple clients, but introduces a daemon, network permissions, and protocol dependencies before the data model is stable. Rejected as the core; retained as an optional adapter.
+
+### Skill plus deterministic CLI
+
+Keeps packaging auditable and usable without any agent runtime. A Skill can guide Codex while the optional MCP adapter serves other clients. Selected.
+
+## 4. Repository Boundary
+
+The private GitHub repository contains:
+
+- Python package and CLI
+- optional MCP adapter
+- Codex Skill
+- JSON schemas
+- synthetic test fixtures
+- Korean and English documentation
+
+It does not contain:
+
+- downloaded videos or audio
+- real YouTube frames
+- captions copied from real videos
+- current `useful-tool` research, gold answers, or private audit traces
+- cookies, tokens, browser profiles, or absolute user-specific paths
+
+Real packs remain local and are ignored by Git.
+
+## 5. Core Commands
+
+### `video-evidence doctor`
+
+Report Python, `yt-dlp`, and `ffmpeg` availability and whether URL acquisition is enabled. It performs no download.
+
+### `video-evidence pack-url`
+
+Given a URL, interval, and sampling strategy, download to a temporary directory, extract timestamped frames, optionally collect an explicitly requested transcript, create a manifest, verify it, and remove the source media unless `--keep-source` is supplied. Existing output paths fail closed.
+
+### `video-evidence pack-local`
+
+Extract a pack from an explicitly supplied local video without network access.
+
+### `video-evidence import-frames`
+
+Create a pack from existing images plus a timestamp map. This is the Stage-04 path for the already extracted Scrapling keyframes.
+
+### `video-evidence verify`
+
+Validate schema, relative paths, allowed file set, byte counts, SHA-256 values, PNG dimensions, unique frame IDs, strictly increasing timestamps, and optional transcript provenance.
+
+### `video-evidence handoff`
+
+Generate a provider-neutral analysis prompt pinned to the pack manifest. The prompt requires every claim to cite frame IDs and forbids network, prior research, and unstated inference.
+
+## 6. Evidence-Pack Contract
+
+Each pack contains only:
+
+```text
+manifest.json
+frames/*.png
+transcript/<optional file>
+handoff/<optional generated prompt>
+```
+
+`manifest.json` records:
+
+- schema version and pack ID
+- source type and redacted source locator
+- requested interval
+- acquisition method and tool versions
+- ordered frame IDs, timestamps, relative filenames, dimensions, bytes, and SHA-256
+- optional transcript filename, bytes, SHA-256, format, and explicit inclusion flag
+- creation time and verification status
+
+Credentials, cookies, temporary paths, and source media paths are never serialized.
+
+## 7. Analysis Boundary
+
+Generated handoffs distinguish three layers:
+
+1. **Observed:** pixels or supplied transcript text directly support the claim.
+2. **Inferred:** a bounded interpretation based on cited evidence.
+3. **Unknown:** evidence is insufficient.
+
+An agent may not claim it watched the source video. It may claim only that it inspected the supplied pack. Each answer cites one or more frame IDs; transcript citations are separate. The pack manifest and generated prompt are pinned by byte count and SHA-256.
+
+## 8. MCP Adapter
+
+The optional stdio server exposes:
+
+- `video_evidence_doctor`
+- `video_evidence_pack_local`
+- `video_evidence_import_frames`
+- `video_evidence_verify`
+- `video_evidence_generate_handoff`
+- `video_evidence_pack_url` only when `VIDEO_EVIDENCE_ALLOW_NETWORK=1`
+
+All path arguments are resolved and validated. Commands never use `shell=True`. The MCP adapter imports the same core functions as the CLI.
+
+## 9. Safety and Failure Handling
+
+- Existing output directories fail with `OUTPUT_EXISTS`.
+- Work is written to a sibling staging directory and promoted only after verification.
+- Failed staging is preserved under a quarantine suffix when safe.
+- URL acquisition is disabled by default in MCP.
+- `pack-url` requires an explicit URL and interval; it never reads browser cookies by default.
+- Temporary source media is deleted after a successful pack unless explicitly retained.
+- Paths in manifests are relative and cannot escape the pack root.
+- Symlinks inside packs are rejected.
+- Real media and packs are covered by `.gitignore`.
+
+## 10. Testing
+
+Tests use generated synthetic PNG files and fake subprocess runners. Coverage includes:
+
+- valid pack creation and verification
+- hash, byte, dimension, timestamp, path traversal, symlink, missing-file, and extra-file failures
+- fail-closed existing outputs
+- staging promotion and quarantine behavior
+- deterministic handoff generation and provenance pins
+- CLI smoke tests
+- MCP tool registration and network-disabled behavior
+- Skill structure validation
+
+A local acceptance test imports the existing fourteen Scrapling keyframes into a Stage-04 pack outside the repository and verifies the manifest without committing the frames.
+
+## 11. Success Criteria
+
+- All automated tests pass.
+- Package builds and CLI help works in a clean virtual environment.
+- Codex Skill passes structural validation and documents the authority boundary.
+- MCP server starts over stdio and lists the expected tools.
+- The real Stage-04 Scrapling frame pack verifies locally and its generated public prompt contains no gold paths or answer strings.
+- GitHub repository exists under `robin-main-hub`, is private, and the default branch is pushed.
+
+## 12. Version-One Scope
+
+Version one supports PNG evidence packs, optional supplied transcripts, local videos, existing frames, and URL acquisition through external `yt-dlp`/`ffmpeg`. It does not provide a web UI, hosted storage, authentication service, automatic semantic scoring, or a persistent MCP daemon.
