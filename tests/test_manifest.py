@@ -46,6 +46,15 @@ TEXT_CASES = [
 ]
 
 
+class _StatWithCtime:
+    def __init__(self, value: os.stat_result, ctime_ns: int) -> None:
+        self._value = value
+        self.st_ctime_ns = ctime_ns
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._value, name)
+
+
 def _png_chunk(chunk_type: bytes, data: bytes) -> bytes:
     checksum = zlib.crc32(chunk_type)
     checksum = zlib.crc32(data, checksum)
@@ -480,6 +489,135 @@ def test_build_manifest_publish_race_never_overwrites_destination(
     assert not list(pack_root.glob(".manifest.json.*.tmp"))
 
 
+def test_build_manifest_detects_pack_root_path_swap_after_publish(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pack_root = _make_unsealed_pack(tmp_path / "original")
+    replacement_root = _make_unsealed_pack(tmp_path / "replacement")
+    build_manifest(
+        replacement_root,
+        _metadata(),
+        [{"path": "frames/only.png", "timestamp_ms": 1_000}],
+    )
+    replacement_manifest = replacement_root / "manifest.json"
+    replacement_bytes = replacement_manifest.read_bytes()
+    replacement_identity = (
+        replacement_manifest.stat().st_dev,
+        replacement_manifest.stat().st_ino,
+    )
+    moved_root = tmp_path / "published-root"
+    real_link = os.link
+    swapped = False
+
+    def swap_root_after_link(
+        source: object, destination: object, **kwargs: object
+    ) -> None:
+        nonlocal swapped
+        real_link(source, destination, **kwargs)
+        if not swapped:
+            pack_root.rename(moved_root)
+            replacement_root.rename(pack_root)
+            swapped = True
+
+    monkeypatch.setattr(os, "link", swap_root_after_link)
+
+    with pytest.raises(ValueError, match="PACK_ROOT_REPLACED"):
+        build_manifest(
+            pack_root,
+            _metadata(),
+            [{"path": "frames/only.png", "timestamp_ms": 1_000}],
+        )
+
+    assert swapped
+    assert (pack_root / "manifest.json").read_bytes() == replacement_bytes
+    assert (
+        (pack_root / "manifest.json").stat().st_dev,
+        (pack_root / "manifest.json").stat().st_ino,
+    ) == replacement_identity
+    assert not (moved_root / "manifest.json").exists()
+
+
+def test_build_manifest_detects_same_bytes_manifest_inode_replacement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pack_root = _make_unsealed_pack(tmp_path)
+    manifest_path = pack_root / "manifest.json"
+    replacement_path = pack_root / ".replacement-manifest"
+    real_close = os.close
+    real_fstat = os.fstat
+    replaced = False
+    published_identity: tuple[int, int] | None = None
+    published_bytes: bytes | None = None
+
+    def replace_manifest_before_verification(file_descriptor: int) -> None:
+        nonlocal replaced, published_identity, published_bytes
+        if not replaced and manifest_path.exists():
+            opened = real_fstat(file_descriptor)
+            current = manifest_path.stat()
+            if (opened.st_dev, opened.st_ino) == (current.st_dev, current.st_ino):
+                published_identity = (current.st_dev, current.st_ino)
+                published_bytes = manifest_path.read_bytes()
+                replacement_path.write_bytes(published_bytes)
+                os.replace(replacement_path, manifest_path)
+                replaced = True
+        real_close(file_descriptor)
+
+    monkeypatch.setattr(os, "close", replace_manifest_before_verification)
+
+    with pytest.raises(ValueError, match="PUBLISHED_MANIFEST_IDENTITY"):
+        build_manifest(
+            pack_root,
+            _metadata(),
+            [{"path": "frames/only.png", "timestamp_ms": 1_000}],
+        )
+
+    assert replaced
+    assert published_identity is not None
+    assert manifest_path.read_bytes() == published_bytes
+    assert (manifest_path.stat().st_dev, manifest_path.stat().st_ino) != published_identity
+
+
+def test_build_manifest_binds_verification_to_published_manifest_sha256(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pack_root = _make_unsealed_pack(tmp_path)
+    manifest_path = pack_root / "manifest.json"
+    real_close = os.close
+    real_fstat = os.fstat
+    mutated = False
+
+    def mutate_manifest_before_verification(file_descriptor: int) -> None:
+        nonlocal mutated
+        if not mutated and manifest_path.exists():
+            opened = real_fstat(file_descriptor)
+            current = manifest_path.stat()
+            if (opened.st_dev, opened.st_ino) == (current.st_dev, current.st_ino):
+                payload = manifest_path.read_bytes()
+                changed = payload.replace(
+                    b"synthetic-pack-001", b"synthetic-pack-002", 1
+                )
+                assert len(changed) == len(payload) and changed != payload
+                manifest_path.write_bytes(changed)
+                os.utime(
+                    manifest_path,
+                    ns=(current.st_atime_ns, current.st_mtime_ns),
+                )
+                mutated = True
+        real_close(file_descriptor)
+
+    monkeypatch.setattr(os, "close", mutate_manifest_before_verification)
+
+    with pytest.raises(ValueError, match="PUBLISHED_MANIFEST_SHA256"):
+        build_manifest(
+            pack_root,
+            _metadata(),
+            [{"path": "frames/only.png", "timestamp_ms": 1_000}],
+        )
+
+    assert mutated
+    assert not manifest_path.exists()
+
+
 @pytest.mark.parametrize("dangling", [False, True])
 def test_build_manifest_rejects_pack_root_symlink(
     tmp_path: Path, dangling: bool
@@ -628,6 +766,46 @@ def test_verify_pack_rejects_tree_entry_budget_before_declared_reads(
 
     report = verify_pack(pack_root)
 
+    _assert_error(report, "TREE_ENTRY_LIMIT")
+    assert not any(error.startswith("VERIFICATION_INTERNAL:") for error in report.errors)
+
+
+def test_verify_pack_bounds_scandir_consumption_before_sorting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pack_root, _ = _make_pack(tmp_path)
+    limit = 2
+    monkeypatch.setattr(manifest_module, "MAX_TREE_ENTRIES", limit)
+
+    class FakeEntry:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+    class GuardedScandir:
+        def __init__(self) -> None:
+            self.consumed = 0
+
+        def __enter__(self) -> "GuardedScandir":
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        def __iter__(self) -> "GuardedScandir":
+            return self
+
+        def __next__(self) -> FakeEntry:
+            self.consumed += 1
+            if self.consumed > limit + 1:
+                raise AssertionError("scandir consumed past remaining budget plus one")
+            return FakeEntry(f"entry-{self.consumed}")
+
+    guarded = GuardedScandir()
+    monkeypatch.setattr(os, "scandir", lambda _: guarded)
+
+    report = verify_pack(pack_root)
+
+    assert guarded.consumed == limit + 1
     _assert_error(report, "TREE_ENTRY_LIMIT")
     assert not any(error.startswith("VERIFICATION_INTERNAL:") for error in report.errors)
 
@@ -820,6 +998,76 @@ def test_verify_pack_detects_tree_mutation_after_initial_inventory(
     report = verify_pack(pack_root)
 
     assert mutated
+    _assert_error(report, "TREE_MUTATED")
+
+
+def test_verify_pack_detects_declared_file_ctime_only_mutation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pack_root, _ = _make_pack(tmp_path)
+    frame = pack_root / "frames" / "first.png"
+    target = frame.stat()
+    target_identity = (target.st_dev, target.st_ino)
+    real_fstat = os.fstat
+    target_calls = 0
+
+    def ctime_mutating_fstat(file_descriptor: int) -> os.stat_result | _StatWithCtime:
+        nonlocal target_calls
+        result = real_fstat(file_descriptor)
+        if (result.st_dev, result.st_ino) == target_identity:
+            target_calls += 1
+            if target_calls >= 2:
+                return _StatWithCtime(result, target.st_ctime_ns + 1)
+        return result
+
+    monkeypatch.setattr(os, "fstat", ctime_mutating_fstat)
+
+    report = verify_pack(pack_root)
+
+    assert target_calls >= 2
+    _assert_error(report, "DECLARED_FILE_MUTATION")
+
+
+def test_verify_pack_detects_directory_ctime_only_mutation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pack_root, _ = _make_pack(tmp_path)
+    frames = (pack_root / "frames").stat()
+    frames_identity = (frames.st_dev, frames.st_ino)
+    real_stat = os.stat
+    real_fstat = os.fstat
+    real_read_declared_snapshot = manifest_module._read_declared_snapshot
+    ctime_changed = False
+
+    def with_changed_ctime(result: os.stat_result) -> os.stat_result | _StatWithCtime:
+        if ctime_changed and (result.st_dev, result.st_ino) == frames_identity:
+            return _StatWithCtime(result, frames.st_ctime_ns + 1)
+        return result
+
+    def ctime_stat(*args: object, **kwargs: object) -> os.stat_result | _StatWithCtime:
+        return with_changed_ctime(real_stat(*args, **kwargs))
+
+    def ctime_fstat(file_descriptor: int) -> os.stat_result | _StatWithCtime:
+        return with_changed_ctime(real_fstat(file_descriptor))
+
+    def change_ctime_before_declared_read(
+        *args: object, **kwargs: object
+    ) -> object:
+        nonlocal ctime_changed
+        ctime_changed = True
+        return real_read_declared_snapshot(*args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", ctime_stat)
+    monkeypatch.setattr(os, "fstat", ctime_fstat)
+    monkeypatch.setattr(
+        manifest_module,
+        "_read_declared_snapshot",
+        change_ctime_before_declared_read,
+    )
+
+    report = verify_pack(pack_root)
+
+    assert ctime_changed
     _assert_error(report, "TREE_MUTATED")
 
 

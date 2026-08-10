@@ -12,6 +12,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from hashlib import sha256
+from itertools import islice
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
@@ -64,6 +65,7 @@ _SHA256_PATTERN = re.compile(r"[0-9a-f]{64}")
 _ASCII_CONTROL_PATTERN = re.compile(r"[\x00-\x1f\x7f]")
 _MAX_PNG_DIMENSION = 0x7FFF_FFFF
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+_StatSignature = tuple[int, int, int, int, int, int]
 
 
 @dataclass(frozen=True)
@@ -84,10 +86,16 @@ class VerificationReport:
 
 @dataclass(frozen=True)
 class _FileSnapshot:
-    identity: tuple[int, int, int, int, int]
+    identity: _StatSignature
     byte_count: int
     sha256: str
     png_dimensions: tuple[int, int] | None
+
+
+@dataclass(frozen=True)
+class _PublishedManifest:
+    identity: _StatSignature
+    sha256: str
 
 
 def sha256_file(path: Path) -> str:
@@ -313,8 +321,7 @@ def _unlink_manifest_identity(
     return True
 
 
-def _write_new_manifest(pack_root: Path, payload: bytes) -> tuple[int, int]:
-    root_fd = _open_pack_root(pack_root)
+def _write_new_manifest(root_fd: int, payload: bytes) -> _PublishedManifest:
     temporary_name: str | None = None
     temporary_fd: int | None = None
     created_identity: tuple[int, int] | None = None
@@ -366,10 +373,20 @@ def _write_new_manifest(pack_root: Path, payload: bytes) -> tuple[int, int]:
         os.unlink(temporary_name, dir_fd=root_fd)
         temporary_name = None
         os.fsync(root_fd)
+        os.fsync(temporary_fd)
+        published_identity = _stat_identity(os.fstat(temporary_fd))
+        published = os.stat(
+            "manifest.json", dir_fd=root_fd, follow_symlinks=False
+        )
+        if _stat_identity(published) != published_identity:
+            raise OSError("published manifest identity changed before verification")
         os.close(temporary_fd)
         temporary_fd = None
         completed = True
-        return created_identity
+        return _PublishedManifest(
+            identity=published_identity,
+            sha256=sha256(payload).hexdigest(),
+        )
     finally:
         if temporary_fd is not None:
             os.close(temporary_fd)
@@ -380,7 +397,18 @@ def _write_new_manifest(pack_root: Path, payload: bytes) -> tuple[int, int]:
                 pass
         if created_identity is not None and not completed:
             _unlink_manifest_identity(root_fd, created_identity)
-        os.close(root_fd)
+
+
+def _path_names_root(pack_root: Path, identity: tuple[int, int]) -> bool:
+    try:
+        current_fd = _open_pack_root(pack_root)
+    except ValueError:
+        return False
+    try:
+        current = os.fstat(current_fd)
+        return (current.st_dev, current.st_ino) == identity
+    finally:
+        os.close(current_fd)
 
 
 def build_manifest(
@@ -476,19 +504,33 @@ def build_manifest(
         },
     }
 
-    created_identity = _write_new_manifest(root, _canonical_bytes(manifest))
-    report = verify_pack(root)
-    if not report.ok:
-        cleanup_fd = _open_pack_root(root)
-        try:
-            removed = _unlink_manifest_identity(cleanup_fd, created_identity)
-        finally:
-            os.close(cleanup_fd)
-        details = "; ".join(report.errors)
-        if not removed:
-            details = f"{details}; MANIFEST_CLEANUP: created manifest identity changed"
-        raise ValueError(f"manifest self-verification failed: {details}")
-    return manifest
+    payload = _canonical_bytes(manifest)
+    root_fd = _open_pack_root(root)
+    retained_root = os.fstat(root_fd)
+    root_identity = (retained_root.st_dev, retained_root.st_ino)
+    try:
+        published = _write_new_manifest(root_fd, payload)
+        report = _verify_pack_fd(root_fd, published)
+        if not _path_names_root(root, root_identity):
+            report = VerificationReport(
+                False,
+                (*report.errors, "PACK_ROOT_REPLACED: pack root path changed"),
+                report.frame_count,
+                report.manifest_sha256,
+            )
+        if not report.ok:
+            removed = _unlink_manifest_identity(
+                root_fd, (published.identity[0], published.identity[1])
+            )
+            details = "; ".join(report.errors)
+            if not removed:
+                details = (
+                    f"{details}; MANIFEST_CLEANUP: created manifest identity changed"
+                )
+            raise ValueError(f"manifest self-verification failed: {details}")
+        return manifest
+    finally:
+        os.close(root_fd)
 
 
 def _error(errors: list[str], code: str, message: str) -> None:
@@ -496,13 +538,14 @@ def _error(errors: list[str], code: str, message: str) -> None:
         errors.append(f"{code}: {message}")
 
 
-def _stat_identity(value: os.stat_result) -> tuple[int, int, int, int, int]:
+def _stat_identity(value: os.stat_result) -> _StatSignature:
     return (
         value.st_dev,
         value.st_ino,
         value.st_mode,
         value.st_size,
         value.st_mtime_ns,
+        value.st_ctime_ns,
     )
 
 
@@ -593,7 +636,7 @@ def _read_declared_snapshot(
     root_fd: int,
     relative_path: PurePosixPath,
     errors: list[str],
-    cache: dict[tuple[int, int, int, int, int], _FileSnapshot],
+    cache: dict[_StatSignature, _FileSnapshot],
     code_prefix: str,
     subject: str,
 ) -> _FileSnapshot | None:
@@ -659,7 +702,7 @@ def _read_declared_snapshot(
 
 def _read_manifest_bytes(
     root_fd: int, errors: list[str]
-) -> tuple[bytes, str] | None:
+) -> tuple[bytes, str, _StatSignature] | None:
     opened = _open_relative_regular(
         root_fd,
         PurePosixPath("manifest.json"),
@@ -670,6 +713,7 @@ def _read_manifest_bytes(
     if opened is None:
         return None
     manifest_fd, before = opened
+    identity = _stat_identity(before)
     try:
         if before.st_size > MAX_MANIFEST_BYTES:
             _error(
@@ -695,7 +739,7 @@ def _read_manifest_bytes(
             )
             return None
         after = os.fstat(manifest_fd)
-        if _stat_identity(after) != _stat_identity(before) or len(payload) != before.st_size:
+        if _stat_identity(after) != identity or len(payload) != before.st_size:
             _error(
                 errors,
                 "MANIFEST_MUTATION",
@@ -703,7 +747,7 @@ def _read_manifest_bytes(
             )
             return None
         result = bytes(payload)
-        return result, sha256(result).hexdigest()
+        return result, sha256(result).hexdigest(), identity
     except OSError as exc:
         _error(errors, "MANIFEST_READ", f"cannot read manifest.json: {exc}")
         return None
@@ -731,7 +775,7 @@ def _scan_tree(
 ) -> tuple[
     set[str],
     set[str],
-    dict[str, tuple[int, int, int, int, int]],
+    dict[str, _StatSignature],
     bool,
 ]:
     files: set[str] = set()
@@ -749,12 +793,23 @@ def _scan_tree(
         before_directory = os.fstat(directory_fd)
         try:
             with os.scandir(directory_fd) as iterator:
-                entries = sorted(iterator, key=lambda entry: entry.name)
+                remaining_budget = MAX_TREE_ENTRIES - entry_count
+                entries = list(islice(iterator, remaining_budget + 1))
         except OSError as exc:
             label = "." if relative_directory is None else relative_directory.as_posix()
             _error(errors, "PACK_SCAN", f"cannot inspect {label}: {exc}")
             complete = False
             return
+
+        if len(entries) > remaining_budget:
+            _error(
+                errors,
+                "TREE_ENTRY_LIMIT",
+                f"evidence tree exceeds {MAX_TREE_ENTRIES} entries",
+            )
+            complete = False
+            return
+        entries.sort(key=lambda entry: entry.name)
 
         for entry in entries:
             entry_count += 1
@@ -940,7 +995,7 @@ def _validate_declared_file(
     relative_path: PurePosixPath,
     record: dict[str, object],
     errors: list[str],
-    cache: dict[tuple[int, int, int, int, int], _FileSnapshot],
+    cache: dict[_StatSignature, _FileSnapshot],
     path_cache: dict[str, _FileSnapshot | None],
     code_prefix: str,
     subject: str,
@@ -1005,7 +1060,7 @@ def _validate_frames(
     value: object,
     root_fd: int,
     errors: list[str],
-    cache: dict[tuple[int, int, int, int, int], _FileSnapshot],
+    cache: dict[_StatSignature, _FileSnapshot],
     path_cache: dict[str, _FileSnapshot | None],
     check_files: bool,
 ) -> tuple[int, set[str]]:
@@ -1113,7 +1168,7 @@ def _validate_transcript(
     value: object,
     root_fd: int,
     errors: list[str],
-    cache: dict[tuple[int, int, int, int, int], _FileSnapshot],
+    cache: dict[_StatSignature, _FileSnapshot],
     path_cache: dict[str, _FileSnapshot | None],
     check_files: bool,
 ) -> set[str]:
@@ -1194,7 +1249,7 @@ def _validate_manifest(
     _validate_source(manifest.get("source"), errors)
     _validate_requested_interval(manifest.get("requested_interval"), errors)
     check_files = _declared_resources_within_budget(manifest, errors)
-    cache: dict[tuple[int, int, int, int, int], _FileSnapshot] = {}
+    cache: dict[_StatSignature, _FileSnapshot] = {}
     path_cache: dict[str, _FileSnapshot | None] = {}
     frame_count, frame_files = _validate_frames(
         manifest.get("frames"), root_fd, errors, cache, path_cache, check_files
@@ -1216,27 +1271,15 @@ def _validate_manifest(
     return frame_count, declared_files, allowed_directories
 
 
-def verify_pack(pack_root: Path) -> VerificationReport:
-    """Verify a v1 evidence pack without raising for malformed input."""
-    root = Path(pack_root)
+def _verify_pack_fd(
+    root_fd: int,
+    published: _PublishedManifest | None = None,
+) -> VerificationReport:
     errors: list[str] = []
     manifest_digest: str | None = None
     frame_count = 0
-    root_fd: int | None = None
 
     try:
-        if root.is_symlink():
-            _error(errors, "PACK_ROOT_SYMLINK", "pack root must not be a symlink")
-            return VerificationReport(False, tuple(errors), 0, None)
-        if not root.exists() or not root.is_dir():
-            _error(errors, "PACK_ROOT", "pack root is missing or is not a directory")
-            return VerificationReport(False, tuple(errors), 0, None)
-        try:
-            root_fd = _open_pack_root(root)
-        except ValueError as exc:
-            _error(errors, "PACK_ROOT", str(exc))
-            return VerificationReport(False, tuple(errors), 0, None)
-
         root_identity = _stat_identity(os.fstat(root_fd))
         files, directories, tree_signatures, tree_complete = _scan_tree(
             root_fd, errors
@@ -1247,8 +1290,20 @@ def verify_pack(pack_root: Path) -> VerificationReport:
         manifest_read = _read_manifest_bytes(root_fd, errors)
         if manifest_read is None:
             return VerificationReport(False, tuple(errors), 0, None)
-        payload, manifest_digest = manifest_read
-
+        payload, manifest_digest, manifest_identity = manifest_read
+        if published is not None:
+            if manifest_identity != published.identity:
+                _error(
+                    errors,
+                    "PUBLISHED_MANIFEST_IDENTITY",
+                    "verified manifest is not the published manifest inode",
+                )
+            if manifest_digest != published.sha256:
+                _error(
+                    errors,
+                    "PUBLISHED_MANIFEST_SHA256",
+                    "verified manifest bytes differ from canonical published bytes",
+                )
         manifest, parsed = _parse_manifest(payload, errors)
         if not parsed:
             declared_files = {"manifest.json"}
@@ -1289,8 +1344,26 @@ def verify_pack(pack_root: Path) -> VerificationReport:
             _error(errors, "TREE_MUTATED", "pack root changed during verification")
     except Exception as exc:  # Verification is deliberately fail-closed and non-throwing.
         _error(errors, "VERIFICATION_INTERNAL", f"verification could not complete: {exc}")
-    finally:
-        if root_fd is not None:
-            os.close(root_fd)
 
     return VerificationReport(not errors, tuple(errors), frame_count, manifest_digest)
+
+
+def verify_pack(pack_root: Path) -> VerificationReport:
+    """Verify a v1 evidence pack without raising for malformed input."""
+    root = Path(pack_root)
+    errors: list[str] = []
+    if root.is_symlink():
+        _error(errors, "PACK_ROOT_SYMLINK", "pack root must not be a symlink")
+        return VerificationReport(False, tuple(errors), 0, None)
+    if not root.exists() or not root.is_dir():
+        _error(errors, "PACK_ROOT", "pack root is missing or is not a directory")
+        return VerificationReport(False, tuple(errors), 0, None)
+    try:
+        root_fd = _open_pack_root(root)
+    except ValueError as exc:
+        _error(errors, "PACK_ROOT", str(exc))
+        return VerificationReport(False, tuple(errors), 0, None)
+    try:
+        return _verify_pack_fd(root_fd)
+    finally:
+        os.close(root_fd)
