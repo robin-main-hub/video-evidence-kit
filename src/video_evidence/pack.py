@@ -666,20 +666,38 @@ def _open_promoted_directory(
     return descriptor, opened
 
 
-def import_frames(
+def _import_frames_fd(
     inputs: Sequence[FrameInput],
-    output_dir: Path,
+    parent_fd: int,
+    output_name: str,
     metadata: Mapping[str, object],
+    display_path: Path,
 ) -> Path:
-    """Import ordered PNGs into a verified pack and promote it without clobbering."""
-    output = Path(output_dir)
-    if not output.name:
-        raise ValueError("INVALID_OUTPUT: output_dir must name a pack directory")
-    output_name = output.name
+    """Seal and promote a pack relative to a caller-retained parent descriptor."""
+    if (
+        not isinstance(output_name, str)
+        or not output_name
+        or output_name in {".", ".."}
+        or Path(output_name).name != output_name
+    ):
+        raise ValueError("INVALID_OUTPUT: output_name must be one safe sibling name")
+    try:
+        output = Path(display_path)
+    except TypeError:
+        raise ValueError("INVALID_OUTPUT: display_path must be path-like") from None
+    if output.name != output_name:
+        raise ValueError("INVALID_OUTPUT: display_path must name output_name")
+    try:
+        retained_parent = os.fstat(parent_fd)
+    except OSError:
+        raise ValueError("INVALID_OUTPUT_PARENT: retained parent is unavailable") from None
+    if not stat.S_ISDIR(retained_parent.st_mode):
+        raise ValueError("INVALID_OUTPUT_PARENT: retained parent must be a directory")
+
+    parent_descriptor = parent_fd
     staging_name = f"{output_name}.staging"
     failed_name = f"{output_name}.failed-staging"
 
-    parent_descriptor = _open_parent_directory(output.parent)
     opened: list[_OpenFrame] = []
     staging_descriptor: int | None = None
     final_descriptor: int | None = None
@@ -817,4 +835,25 @@ def import_frames(
             os.close(staging_descriptor)
         for item in opened:
             os.close(item.descriptor)
+
+
+def import_frames(
+    inputs: Sequence[FrameInput],
+    output_dir: Path,
+    metadata: Mapping[str, object],
+) -> Path:
+    """Import ordered PNGs into a verified pack and promote it without clobbering."""
+    output = Path(output_dir)
+    if not output.name:
+        raise ValueError("INVALID_OUTPUT: output_dir must name a pack directory")
+    parent_descriptor = _open_parent_directory(output.parent)
+    try:
+        return _import_frames_fd(
+            inputs,
+            parent_descriptor,
+            output.name,
+            metadata,
+            output,
+        )
+    finally:
         os.close(parent_descriptor)

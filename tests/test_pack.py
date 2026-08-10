@@ -175,6 +175,182 @@ def test_import_frames_is_deterministic_across_output_locations(tmp_path: Path) 
     ).read_bytes()
 
 
+def test_private_fd_import_matches_public_import_and_keeps_caller_fd_open(
+    tmp_path: Path,
+) -> None:
+    frame = _single_input(tmp_path)
+    anchored_output = tmp_path / "anchored-pack"
+    public_output = tmp_path / "public-pack"
+    parent_descriptor = os.open(tmp_path, pack_module._directory_flags())
+    try:
+        result = pack_module._import_frames_fd(
+            [frame],
+            parent_descriptor,
+            anchored_output.name,
+            _metadata(),
+            anchored_output,
+        )
+
+        assert result == anchored_output
+        assert stat.S_ISDIR(os.fstat(parent_descriptor).st_mode)
+    finally:
+        os.close(parent_descriptor)
+
+    assert import_frames([frame], public_output, _metadata()) == public_output
+    assert verify_pack(anchored_output).ok
+    assert verify_pack(public_output).ok
+    assert (anchored_output / "manifest.json").read_bytes() == (
+        public_output / "manifest.json"
+    ).read_bytes()
+
+
+def test_private_fd_import_preflight_collision_uses_retained_parent(
+    tmp_path: Path,
+) -> None:
+    frame = _single_input(tmp_path)
+    parent = tmp_path / "original"
+    moved = tmp_path / "moved"
+    parent.mkdir()
+    parent_descriptor = os.open(parent, pack_module._directory_flags())
+    os.rename(parent, moved)
+    parent.mkdir()
+    (moved / "anchored-pack").mkdir()
+    try:
+        with pytest.raises(ValueError, match="OUTPUT_EXISTS"):
+            pack_module._import_frames_fd(
+                [frame],
+                parent_descriptor,
+                "anchored-pack",
+                _metadata(),
+                parent / "anchored-pack",
+            )
+
+        assert list(parent.iterdir()) == []
+        assert (moved / "anchored-pack").is_dir()
+    finally:
+        os.close(parent_descriptor)
+        parent.rmdir()
+        os.rename(moved, parent)
+
+
+def test_private_fd_import_promotion_collision_uses_retained_parent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    frame = _single_input(tmp_path)
+    parent = tmp_path / "original"
+    moved = tmp_path / "moved"
+    parent.mkdir()
+    parent_descriptor = os.open(parent, pack_module._directory_flags())
+    os.rename(parent, moved)
+    parent.mkdir()
+    real_rename = pack_module._rename_noreplace_at
+    sentinel = b"anchored promotion collision\n"
+
+    def collide_at_promotion(
+        retained_parent: int, source_name: str, destination_name: str
+    ) -> None:
+        if source_name == "anchored-pack.staging" and destination_name == "anchored-pack":
+            os.mkdir(destination_name, mode=0o700, dir_fd=retained_parent)
+            destination_descriptor = os.open(
+                destination_name,
+                pack_module._directory_flags(),
+                dir_fd=retained_parent,
+            )
+            try:
+                sentinel_descriptor = os.open(
+                    "sentinel",
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                    0o600,
+                    dir_fd=destination_descriptor,
+                )
+                try:
+                    os.write(sentinel_descriptor, sentinel)
+                finally:
+                    os.close(sentinel_descriptor)
+            finally:
+                os.close(destination_descriptor)
+        real_rename(retained_parent, source_name, destination_name)
+
+    monkeypatch.setattr(pack_module, "_rename_noreplace_at", collide_at_promotion)
+    try:
+        with pytest.raises(ValueError, match="OUTPUT_EXISTS") as caught:
+            pack_module._import_frames_fd(
+                [frame],
+                parent_descriptor,
+                "anchored-pack",
+                _metadata(),
+                parent / "anchored-pack",
+            )
+
+        assert list(parent.iterdir()) == []
+        assert (moved / "anchored-pack" / "sentinel").read_bytes() == sentinel
+        assert verify_pack(moved / "anchored-pack.failed-staging").ok
+        assert any("STAGING_QUARANTINED" in note for note in caught.value.__notes__)
+    finally:
+        os.close(parent_descriptor)
+        parent.rmdir()
+        os.rename(moved, parent)
+
+
+def test_private_fd_import_quarantine_collision_uses_retained_parent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    frame = _single_input(tmp_path)
+    parent = tmp_path / "original"
+    moved = tmp_path / "moved"
+    parent.mkdir()
+    parent_descriptor = os.open(parent, pack_module._directory_flags())
+    os.rename(parent, moved)
+    parent.mkdir()
+    sentinel = b"anchored quarantine collision\n"
+
+    def fail_with_quarantine_collision(
+        _source: object, _destination_descriptor: int
+    ) -> None:
+        os.mkdir("anchored-pack.failed-staging", mode=0o700, dir_fd=parent_descriptor)
+        failed_descriptor = os.open(
+            "anchored-pack.failed-staging",
+            pack_module._directory_flags(),
+            dir_fd=parent_descriptor,
+        )
+        try:
+            sentinel_descriptor = os.open(
+                "sentinel",
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                0o600,
+                dir_fd=failed_descriptor,
+            )
+            try:
+                os.write(sentinel_descriptor, sentinel)
+            finally:
+                os.close(sentinel_descriptor)
+        finally:
+            os.close(failed_descriptor)
+        raise OSError("injected anchored copy failure")
+
+    monkeypatch.setattr(pack_module, "_copy_fd", fail_with_quarantine_collision)
+    try:
+        with pytest.raises(OSError, match="injected anchored copy failure") as caught:
+            pack_module._import_frames_fd(
+                [frame],
+                parent_descriptor,
+                "anchored-pack",
+                _metadata(),
+                parent / "anchored-pack",
+            )
+
+        assert list(parent.iterdir()) == []
+        assert (moved / "anchored-pack.staging").is_dir()
+        assert (
+            moved / "anchored-pack.failed-staging" / "sentinel"
+        ).read_bytes() == sentinel
+        assert any("STAGING_PRESERVED" in note for note in caught.value.__notes__)
+    finally:
+        os.close(parent_descriptor)
+        parent.rmdir()
+        os.rename(moved, parent)
+
+
 @pytest.mark.parametrize("existing_name", ["output", "staging", "failed"])
 @pytest.mark.parametrize("existing_kind", ["regular", "directory", "dangling_symlink"])
 def test_import_frames_rejects_every_existing_destination_node_by_lexists(

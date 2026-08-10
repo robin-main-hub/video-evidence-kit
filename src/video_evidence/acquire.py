@@ -21,7 +21,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from .manifest import MAX_FRAMES
-from .pack import FrameInput, import_frames
+from .pack import FrameInput, _import_frames_fd, import_frames
 
 
 _SUBPROCESS_TIMEOUT_SECONDS = 30
@@ -103,10 +103,17 @@ class _OpenSource:
 
 
 @dataclass(frozen=True)
-class _PreservedSource:
+class _OutputParent:
     parent_descriptor: int
     parent_path: Path
     parent_identity: _NodeIdentity
+    output_name: str
+    display_path: Path
+
+
+@dataclass(frozen=True)
+class _PreservedSource:
+    parent_descriptor: int
     name: str
     identity: _NodeIdentity
 
@@ -909,24 +916,15 @@ def _directory_flags() -> int:
     return os.O_RDONLY | nofollow | directory | getattr(os, "O_CLOEXEC", 0)
 
 
-def _preserve_source(
-    source: _OpenSource,
-    output_dir: Path,
-    suffix: str,
-) -> _PreservedSource:
+def _open_output_parent(output_dir: Path) -> _OutputParent:
     output = Path(output_dir)
-    if not output.name or _SAFE_SUFFIX.fullmatch(suffix) is None:
-        raise ValueError("INVALID_OUTPUT: preserved source destination is invalid")
-    name = f"{output.name}.source{suffix}"
+    if not output.name or output.name in {".", ".."}:
+        raise ValueError("INVALID_OUTPUT: output_dir must name a pack directory")
     parent_path = Path(os.path.abspath(output.parent))
     try:
         parent_fd = os.open(parent_path, _directory_flags())
     except OSError:
         raise ValueError("INVALID_OUTPUT: output parent must be a no-follow directory") from None
-
-    destination_fd: int | None = None
-    created_identity: _NodeIdentity | None = None
-    keep_parent_open = False
     try:
         retained_parent = os.fstat(parent_fd)
         try:
@@ -939,6 +937,31 @@ def _preserve_source(
             or _node_identity(named_parent) != _node_identity(retained_parent)
         ):
             raise ValueError("OUTPUT_PARENT_CHANGED: output parent identity changed")
+        return _OutputParent(
+            parent_descriptor=parent_fd,
+            parent_path=parent_path,
+            parent_identity=_node_identity(retained_parent),
+            output_name=output.name,
+            display_path=output,
+        )
+    except BaseException:
+        os.close(parent_fd)
+        raise
+
+
+def _preserve_source(
+    source: _OpenSource,
+    output_parent: _OutputParent,
+    suffix: str,
+) -> _PreservedSource:
+    if _SAFE_SUFFIX.fullmatch(suffix) is None:
+        raise ValueError("INVALID_OUTPUT: preserved source destination is invalid")
+    name = f"{output_parent.output_name}.source{suffix}"
+    parent_fd = output_parent.parent_descriptor
+
+    destination_fd: int | None = None
+    created_identity: _NodeIdentity | None = None
+    try:
         try:
             os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
         except FileNotFoundError:
@@ -975,11 +998,8 @@ def _preserve_source(
         final = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
         if _node_identity(final) != created_identity or not stat.S_ISREG(final.st_mode):
             raise OSError("preserved source identity changed")
-        keep_parent_open = True
         return _PreservedSource(
             parent_descriptor=parent_fd,
-            parent_path=parent_path,
-            parent_identity=_node_identity(retained_parent),
             name=name,
             identity=created_identity,
         )
@@ -1010,9 +1030,6 @@ def _preserve_source(
         if isinstance(exc, (KeyboardInterrupt, SystemExit)):
             raise
         raise ValueError("ACQUISITION_FAILED: preserved source copy failed") from None
-    finally:
-        if not keep_parent_open:
-            os.close(parent_fd)
 
 
 def _remove_preserved_source(preserved: _PreservedSource, error: BaseException) -> None:
@@ -1034,19 +1051,21 @@ def _remove_preserved_source(preserved: _PreservedSource, error: BaseException) 
         error.add_note("PRESERVED_SOURCE_CLEANUP_FAILED")
 
 
-def _assert_output_parent_anchored(preserved: _PreservedSource) -> None:
+def _assert_output_parent_bound(output_parent: _OutputParent) -> None:
     try:
-        retained = os.fstat(preserved.parent_descriptor)
-        named = os.stat(preserved.parent_path, follow_symlinks=False)
+        retained = os.fstat(output_parent.parent_descriptor)
+        named = os.stat(output_parent.parent_path, follow_symlinks=False)
     except OSError:
-        raise ValueError("OUTPUT_PARENT_CHANGED: output parent is unavailable") from None
+        raise ValueError(
+            "OUTPUT_PARENT_UNBOUND: anchored pack preserved for audit"
+        ) from None
     if (
         not stat.S_ISDIR(named.st_mode)
         or stat.S_ISLNK(named.st_mode)
-        or _node_identity(retained) != preserved.parent_identity
-        or _node_identity(named) != preserved.parent_identity
+        or _node_identity(retained) != output_parent.parent_identity
+        or _node_identity(named) != output_parent.parent_identity
     ):
-        raise ValueError("OUTPUT_PARENT_CHANGED: output parent identity changed")
+        raise ValueError("OUTPUT_PARENT_UNBOUND: anchored pack preserved for audit")
 
 
 def pack_local(
@@ -1090,17 +1109,18 @@ def pack_url(
     normalized_url = _validate_url(url)
     if not isinstance(keep_source, bool):
         raise ValueError("INVALID_INPUT: keep_source must be a bool")
-    _authorize_url_destination(normalized_url)
 
-    yt_dlp = _require_tool("yt-dlp")
-    ffmpeg = _require_tool("ffmpeg")
-    yt_dlp_version = _required_version("yt-dlp", yt_dlp)
-    url_digest = sha256(normalized_url.encode("utf-8")).hexdigest()
-
+    output_parent = _open_output_parent(Path(output_dir))
     source: _OpenSource | None = None
     preserved: _PreservedSource | None = None
-    succeeded = False
+    pack_published = False
     try:
+        _authorize_url_destination(normalized_url)
+        yt_dlp = _require_tool("yt-dlp")
+        ffmpeg = _require_tool("ffmpeg")
+        yt_dlp_version = _required_version("yt-dlp", yt_dlp)
+        url_digest = sha256(normalized_url.encode("utf-8")).hexdigest()
+
         with _temporary_root() as temporary:
             temp_root = Path(temporary)
             temp_root.chmod(0o700)
@@ -1148,8 +1168,7 @@ def pack_url(
             frames = _extract_frames(ffmpeg, source, temp_root, requested)
 
             if keep_source:
-                preserved = _preserve_source(source, Path(output_dir), suffix)
-                _assert_output_parent_anchored(preserved)
+                preserved = _preserve_source(source, output_parent, suffix)
             provenance_digest = sha256(
                 f"url:{url_digest}:media:{source.digest}".encode("ascii")
             ).hexdigest()
@@ -1162,17 +1181,21 @@ def pack_url(
                     "ffmpeg": ffmpeg_version,
                 },
             )
-            result = import_frames(frames, Path(output_dir), metadata)
-            if preserved is not None:
-                _assert_output_parent_anchored(preserved)
-            succeeded = True
+            result = _import_frames_fd(
+                frames,
+                output_parent.parent_descriptor,
+                output_parent.output_name,
+                metadata,
+                output_parent.display_path,
+            )
+            pack_published = True
+            _assert_output_parent_bound(output_parent)
             return result
     except BaseException as exc:
-        if preserved is not None and not succeeded:
+        if preserved is not None and not pack_published:
             _remove_preserved_source(preserved, exc)
         raise
     finally:
-        if preserved is not None:
-            os.close(preserved.parent_descriptor)
+        os.close(output_parent.parent_descriptor)
         if source is not None:
             os.close(source.descriptor)

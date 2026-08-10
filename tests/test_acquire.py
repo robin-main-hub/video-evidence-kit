@@ -23,6 +23,7 @@ from typing import Any
 import pytest
 
 import video_evidence.acquire as acquire
+from video_evidence.manifest import verify_pack
 from video_evidence.pack import FrameInput
 
 
@@ -176,6 +177,33 @@ def _capturing_importer(
     return fake_import
 
 
+def _capturing_fd_importer(
+    captured: dict[str, object], *, create_output: bool = True
+) -> Callable[[Sequence[FrameInput], int, str, Mapping[str, object], Path], Path]:
+    def fake_import(
+        inputs: Sequence[FrameInput],
+        parent_descriptor: int,
+        output_name: str,
+        metadata: Mapping[str, object],
+        display_path: Path,
+    ) -> Path:
+        captured["inputs"] = tuple(inputs)
+        captured["frame_bytes"] = tuple(Path(item.path).read_bytes() for item in inputs)
+        captured["frame_paths"] = tuple(Path(item.path) for item in inputs)
+        captured["output_dir"] = Path(display_path)
+        captured["output_name"] = output_name
+        captured["parent_identity"] = (
+            os.fstat(parent_descriptor).st_dev,
+            os.fstat(parent_descriptor).st_ino,
+        )
+        captured["metadata"] = json.loads(json.dumps(metadata))
+        if create_output:
+            os.mkdir(output_name, dir_fd=parent_descriptor)
+        return Path(display_path)
+
+    return fake_import
+
+
 def _assert_safe_subprocess_kwargs(
     kwargs: Mapping[str, object], *, pass_fds: tuple[int, ...]
 ) -> None:
@@ -260,7 +288,9 @@ def test_default_public_video_host_allowlist(
     _install_tools(monkeypatch, runner)
     monkeypatch.delenv("VIDEO_EVIDENCE_ALLOWED_HOSTS", raising=False)
     captured: dict[str, object] = {}
-    monkeypatch.setattr(acquire, "import_frames", _capturing_importer(captured))
+    monkeypatch.setattr(
+        acquire, "_import_frames_fd", _capturing_fd_importer(captured)
+    )
 
     acquire.pack_url(url, tmp_path / "pack", [0], allow_network=True)
 
@@ -315,7 +345,7 @@ def test_extension_allowlist_distinguishes_exact_and_suffix_hosts(
         "VIDEO_EVIDENCE_ALLOWED_HOSTS",
         "media.example.com,.videos.example.net",
     )
-    monkeypatch.setattr(acquire, "import_frames", _capturing_importer({}))
+    monkeypatch.setattr(acquire, "_import_frames_fd", _capturing_fd_importer({}))
 
     for index, host in enumerate(
         ("media.example.com", "videos.example.net", "cdn.videos.example.net")
@@ -551,8 +581,65 @@ def test_supervisor_timeout_kills_process_group_and_reaps(
     assert process.wait_calls[-1] is None
 
 
+def test_keep_source_parent_swap_and_restore_publishes_pack_and_source_together(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    base = tmp_path / "base"
+    parent = base / "original"
+    moved = base / "moved"
+    parent.mkdir(parents=True)
+    output = parent / "pack"
+    runner = FakeRunner()
+    _install_tools(monkeypatch, runner)
+    real_import = acquire._import_frames_fd
+    decoy_was_empty = False
+
+    def swapping_import(
+        inputs: Sequence[FrameInput],
+        parent_descriptor: int,
+        output_name: str,
+        metadata: Mapping[str, object],
+        display_path: Path,
+    ) -> Path:
+        nonlocal decoy_was_empty
+        os.rename(parent, moved)
+        parent.mkdir()
+        try:
+            result = real_import(
+                inputs,
+                parent_descriptor,
+                output_name,
+                metadata,
+                display_path,
+            )
+            decoy_was_empty = list(parent.iterdir()) == []
+            assert (moved / "pack").is_dir()
+            assert (moved / "pack.source.mp4").is_file()
+            return result
+        finally:
+            parent.rmdir()
+            os.rename(moved, parent)
+
+    monkeypatch.setattr(acquire, "_import_frames_fd", swapping_import)
+
+    result = acquire.pack_url(
+        "https://example.com/video",
+        output,
+        [0],
+        allow_network=True,
+        keep_source=True,
+    )
+
+    assert result == output
+    assert decoy_was_empty
+    assert verify_pack(output).ok
+    assert (parent / "pack.source.mp4").read_bytes() == b"source-media"
+    assert not os.path.lexists(moved)
+
+
 @pytest.mark.parametrize("replacement", [False, True])
-def test_keep_source_parent_swap_fails_and_cleans_through_anchored_fd(
+def test_unbound_output_parent_preserves_anchored_pack_and_source_for_audit(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     replacement: bool,
@@ -564,20 +651,29 @@ def test_keep_source_parent_swap_fails_and_cleans_through_anchored_fd(
     output = parent / "pack"
     runner = FakeRunner()
     _install_tools(monkeypatch, runner)
+    real_import = acquire._import_frames_fd
 
     def swapping_import(
-        _inputs: Sequence[FrameInput],
-        _output_dir: Path,
-        _metadata: Mapping[str, object],
+        inputs: Sequence[FrameInput],
+        parent_descriptor: int,
+        output_name: str,
+        metadata: Mapping[str, object],
+        display_path: Path,
     ) -> Path:
         os.rename(parent, moved)
         if replacement:
             parent.mkdir()
-        return output
+        return real_import(
+            inputs,
+            parent_descriptor,
+            output_name,
+            metadata,
+            display_path,
+        )
 
-    monkeypatch.setattr(acquire, "import_frames", swapping_import)
+    monkeypatch.setattr(acquire, "_import_frames_fd", swapping_import)
 
-    with pytest.raises(ValueError, match="OUTPUT_PARENT_CHANGED"):
+    with pytest.raises(ValueError, match="OUTPUT_PARENT_UNBOUND"):
         acquire.pack_url(
             "https://example.com/video",
             output,
@@ -586,7 +682,9 @@ def test_keep_source_parent_swap_fails_and_cleans_through_anchored_fd(
             keep_source=True,
         )
 
-    assert not os.path.lexists(moved / "pack.source.mp4")
+    assert verify_pack(moved / "pack").ok
+    assert (moved / "pack.source.mp4").read_bytes() == b"source-media"
+    assert not os.path.lexists(parent / "pack")
     assert not os.path.lexists(parent / "pack.source.mp4")
 
 
@@ -604,14 +702,16 @@ def test_same_url_with_different_media_has_distinct_opaque_provenance(
 
     def capture(
         _inputs: Sequence[FrameInput],
-        output_dir: Path,
+        parent_descriptor: int,
+        output_name: str,
         metadata: Mapping[str, object],
+        display_path: Path,
     ) -> Path:
         manifests.append(json.loads(json.dumps(metadata)))
-        output_dir.mkdir()
-        return output_dir
+        os.mkdir(output_name, dir_fd=parent_descriptor)
+        return display_path
 
-    monkeypatch.setattr(acquire, "import_frames", capture)
+    monkeypatch.setattr(acquire, "_import_frames_fd", capture)
     url = "https://example.com/watch?v=private-video-id"
 
     for index in range(2):
@@ -1011,7 +1111,9 @@ def test_pack_url_uses_safe_ytdlp_command_opaque_metadata_and_import_frames(
     runner = FakeRunner(download_action=download)
     lookups = _install_tools(monkeypatch, runner)
     captured: dict[str, object] = {}
-    monkeypatch.setattr(acquire, "import_frames", _capturing_importer(captured))
+    monkeypatch.setattr(
+        acquire, "_import_frames_fd", _capturing_fd_importer(captured)
+    )
     output = tmp_path / "url-pack"
 
     result = acquire.pack_url(url, output, [1_000, 2_500], allow_network=True)
@@ -1131,7 +1233,7 @@ def test_url_requires_exactly_one_safe_downloaded_regular_file(
         imported = True
         raise AssertionError("unsafe media must not reach import_frames")
 
-    monkeypatch.setattr(acquire, "import_frames", forbidden_import)
+    monkeypatch.setattr(acquire, "_import_frames_fd", forbidden_import)
 
     with pytest.raises(ValueError, match="ACQUISITION_FAILED") as caught:
         acquire.pack_url(
@@ -1257,7 +1359,9 @@ def test_keep_source_preserves_exclusive_fsynced_copy_adjacent_to_pack(
     runner = FakeRunner(download_action=download)
     _install_tools(monkeypatch, runner)
     captured: dict[str, object] = {}
-    monkeypatch.setattr(acquire, "import_frames", _capturing_importer(captured))
+    monkeypatch.setattr(
+        acquire, "_import_frames_fd", _capturing_fd_importer(captured)
+    )
     output = tmp_path / "pack"
 
     acquire.pack_url(
@@ -1301,7 +1405,7 @@ def test_keep_source_collision_fails_before_import_without_clobbering(
         imported = True
         raise AssertionError("collision must precede import_frames")
 
-    monkeypatch.setattr(acquire, "import_frames", forbidden_import)
+    monkeypatch.setattr(acquire, "_import_frames_fd", forbidden_import)
 
     with pytest.raises(ValueError, match="OUTPUT_EXISTS"):
         acquire.pack_url(
@@ -1340,7 +1444,7 @@ def test_keep_source_copy_failure_removes_owned_partial_and_cleans_temp(
         raise AssertionError("failed preservation must precede import_frames")
 
     monkeypatch.setattr(acquire, "_copy_fd_contents", fail_copy)
-    monkeypatch.setattr(acquire, "import_frames", forbidden_import)
+    monkeypatch.setattr(acquire, "_import_frames_fd", forbidden_import)
     output = tmp_path / "pack"
 
     with pytest.raises(ValueError, match="ACQUISITION_FAILED") as caught:
@@ -1358,18 +1462,24 @@ def test_keep_source_copy_failure_removes_owned_partial_and_cleans_temp(
     assert all(not root.exists() for root in runner.temp_roots)
 
 
-def test_keep_source_is_removed_when_import_frames_fails(
+def test_keep_source_failure_cleanup_uses_retained_output_parent_fd(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     runner = FakeRunner()
     _install_tools(monkeypatch, runner)
     expected = RuntimeError("seal failure")
 
+    parent = tmp_path / "original"
+    moved = tmp_path / "moved"
+    parent.mkdir()
+    output = parent / "pack"
+
     def failing_import(*_args: object, **_kwargs: object) -> Path:
+        os.rename(parent, moved)
+        parent.mkdir()
         raise expected
 
-    monkeypatch.setattr(acquire, "import_frames", failing_import)
-    output = tmp_path / "pack"
+    monkeypatch.setattr(acquire, "_import_frames_fd", failing_import)
 
     with pytest.raises(RuntimeError) as caught:
         acquire.pack_url(
@@ -1381,5 +1491,6 @@ def test_keep_source_is_removed_when_import_frames_fails(
         )
 
     assert caught.value is expected
-    assert not os.path.lexists(tmp_path / "pack.source.mp4")
+    assert not os.path.lexists(moved / "pack.source.mp4")
+    assert not os.path.lexists(parent / "pack.source.mp4")
     assert all(not root.exists() for root in runner.temp_roots)
