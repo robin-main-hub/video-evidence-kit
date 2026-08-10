@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "video-evidence": {
+      "command": "video-evidence-mcp",
+      "args": [],
+      "env": {
+        "VIDEO_EVIDENCE_ALLOW_NETWORK": "0"
+      }
+    }
+  }
+}
