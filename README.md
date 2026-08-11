@@ -4,6 +4,14 @@ Video Evidence Kit turns timestamped PNGs, a local video, or an explicitly autho
 
 > A pack is *logically immutable*: the manifest pins every evidence file by path, byte count, dimensions, and SHA-256. The tool creates a new directory, refuses to overwrite an existing output, and verification detects changes. It does not claim to set an operating-system immutability flag.
 
+## Documentation
+
+- [Detailed Korean MCP operations runbook](docs/MCP-OPERATIONS.ko.md)
+- [Executable real-stdio walkthrough](examples/README.ko.md)
+- [Generic MCP client configuration](docs/mcp-config.example.json)
+- [Codex Skill](skills/video-evidence/SKILL.md)
+- [Evidence Pack v1 JSON Schema](docs/schemas/manifest-v1.schema.json)
+
 ## Architecture
 
 ```mermaid
@@ -154,7 +162,7 @@ Invoke `$video-evidence` in a new Codex task.
 
 ## MCP v2 adapter
 
-Install the `mcp` extra and use the checked-in [exact stdio configuration example](docs/mcp-config.example.json). The server exposes six tools:
+Install the `mcp` extra and use the checked-in [exact stdio configuration example](docs/mcp-config.example.json). The [detailed Korean operations runbook](docs/MCP-OPERATIONS.ko.md) covers Codex registration, every tool contract, security, troubleshooting, upgrades, rollback, and removal. The [walkthrough](examples/mcp_stdio_walkthrough.py) starts a real stdio child server and seals two synthetic PNGs with network access disabled. The server exposes six tools:
 
 - `video_evidence_doctor`
 - `video_evidence_pack_local`

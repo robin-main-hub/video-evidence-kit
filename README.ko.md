@@ -6,6 +6,14 @@ Video Evidence Kit은 시간정보가 붙은 PNG 프레임, 로컬 영상, 또�
 
 [English](README.md)
 
+## 바로가기
+
+- [MCP 설치·Codex 등록·6개 도구 계약·장애 대응 운영 매뉴얼](docs/MCP-OPERATIONS.ko.md)
+- [실제로 stdio 서버를 실행하는 재현 walkthrough](examples/README.ko.md)
+- [범용 MCP 클라이언트 설정 예시](docs/mcp-config.example.json)
+- [Codex Skill](skills/video-evidence/SKILL.md)
+- [Evidence Pack v1 JSON Schema](docs/schemas/manifest-v1.schema.json)
+
 ## 왜 이 구조인가
 
 영상 접근 능력은 에이전트·세션·플랫폼마다 다릅니다. 반면 검증 가능한 증거 형식은 특정 AI에 종속될 이유가 없습니다. 따라서 아래 책임을 분리합니다.
@@ -231,7 +239,7 @@ cp -R skills/video-evidence ~/.codex/skills/video-evidence
 
 ## 선택형 MCP v2 어댑터
 
-`mcp` extra를 설치하고, 저장소에 포함된 [정확한 stdio 설정 예시](docs/mcp-config.example.json)를 사용하십시오.
+`mcp` extra를 설치하고, 저장소에 포함된 [정확한 stdio 설정 예시](docs/mcp-config.example.json)를 사용하십시오. Codex CLI 등록 명령, 각 도구의 완전한 JSON 인자·응답, 실전 운영 레시피, 업그레이드·롤백·해제 절차는 [MCP 운영 매뉴얼](docs/MCP-OPERATIONS.ko.md)에 있습니다. 실제 MCP client가 stdio 서버를 실행하는 코드는 [walkthrough](examples/mcp_stdio_walkthrough.py)로 재현할 수 있습니다.
 
 노출 도구는 정확히 여섯 개입니다.
 
