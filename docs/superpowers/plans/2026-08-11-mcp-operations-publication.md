@@ -114,11 +114,11 @@ Run targeted walkthrough test, full `python -m pytest -q`, `python -m build`, Sk
 
 Confirm no real video, audio, frame, transcript, cookie, token, private URL, local pack, or generated handoff is tracked; confirm every numeric claim in documentation comes from the fresh verification output.
 
-- [ ] **Step 3: Commit and publish**
+- [x] **Step 3: Commit and publish**
 
 Commit the documentation, example, acceptance test, and completed plan on `codex/document-mcp-operations`; integrate to `main` without overwriting unrelated work; push `main`; and verify `origin/main` points at the local final commit.
 
-- [ ] **Step 4: Write the canonical BIG-SHOT record**
+- [x] **Step 4: Write the canonical BIG-SHOT record**
 
 After re-reading the canonical routing state, double-check the next worklog number from both INDEX and filenames. Record `프로젝트: <mapped project>`, private repo URL, final commit SHA, installed MCP/Skill paths, six-tool surface, network gate, real walkthrough command/result, full verification counts, GitHub metadata, limitations, decisions, and any failed attempts with reasons. Append one exact matching INDEX row and verify every new wiki link resolves.
 
@@ -157,3 +157,11 @@ Fresh verification on 2026-08-11:
 - post-correction independent re-review: `Critical 0 / Important 0 / Minor 0`; focused reviewer suite `73 passed in 3.94s`.
 
 One verification attempt ran the full suite and a separate build concurrently. Because the distribution-membership test itself invokes setuptools sdist creation, both processes used the same project-local sdist staging name and the separate build observed an incomplete staging tree. The test suite still passed; no repository source failed. The build gate was therefore rerun serially in a fresh output directory and produced both the sdist and wheel successfully.
+
+Publication and durable-record receipts:
+
+- private GitHub `main` first publication: `67301955cc364a5621913fb9bacfc4dba6d7e7c8`, verified equal to `refs/heads/main`;
+- post-merge isolated-venv suite: `629 passed in 6.40s`;
+- canonical BIG-SHOT log: `ai-ops/repos/video-evidence-kit/20260811_Codex_video-evidence-kit-v0.1-정밀기록-0001_작업로그.md`;
+- canonical BIG-SHOT repo index: `ai-ops/repos/video-evidence-kit/INDEX-video-evidence-kit.md`, exact `video-evidence-kit#0001` 1:1 row;
+- top-level BIG-SHOT catalog: `ai-ops/INDEX-ai-ops.md` registered `video-evidence-kit` without modifying `PROJECT_MAP.md`.
