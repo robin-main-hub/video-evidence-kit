@@ -153,7 +153,6 @@ def _install_tools(
         ],
         raising=False,
     )
-    monkeypatch.setenv("VIDEO_EVIDENCE_ALLOWED_HOSTS", "example.com")
     return lookups
 
 
@@ -297,6 +296,34 @@ def test_default_public_video_host_allowlist(
     assert captured["output_dir"] == tmp_path / "pack"
 
 
+def test_environment_cannot_expand_builtin_provider_boundary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner = FakeRunner()
+    lookups = _install_tools(monkeypatch, runner)
+    monkeypatch.setenv("VIDEO_EVIDENCE_ALLOWED_HOSTS", "example.com")
+    resolved = False
+
+    def forbidden_resolver(*_args: object, **_kwargs: object) -> list[object]:
+        nonlocal resolved
+        resolved = True
+        raise AssertionError("non-provider host must not reach DNS")
+
+    monkeypatch.setattr(acquire, "_DNS_RESOLVER", forbidden_resolver, raising=False)
+
+    with pytest.raises(ValueError, match="NETWORK_DESTINATION_DENIED"):
+        acquire.pack_url(
+            "https://example.com/video",
+            tmp_path / "pack",
+            [0],
+            allow_network=True,
+        )
+
+    assert not resolved
+    assert lookups == []
+    assert runner.calls == []
+
+
 @pytest.mark.parametrize(
     "addresses",
     [
@@ -332,76 +359,6 @@ def test_url_dns_requires_every_answer_to_be_global(
             allow_network=True,
         )
 
-    assert lookups == []
-    assert runner.calls == []
-
-
-def test_extension_allowlist_distinguishes_exact_and_suffix_hosts(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    runner = FakeRunner()
-    _install_tools(monkeypatch, runner)
-    monkeypatch.setenv(
-        "VIDEO_EVIDENCE_ALLOWED_HOSTS",
-        "media.example.com,.videos.example.net",
-    )
-    monkeypatch.setattr(acquire, "_import_frames_fd", _capturing_fd_importer({}))
-
-    for index, host in enumerate(
-        ("media.example.com", "videos.example.net", "cdn.videos.example.net")
-    ):
-        acquire.pack_url(
-            f"https://{host}/video",
-            tmp_path / f"pack-{index}",
-            [0],
-            allow_network=True,
-        )
-
-    before = len(runner.calls)
-    with pytest.raises(ValueError, match="NETWORK_DESTINATION_DENIED"):
-        acquire.pack_url(
-            "https://sub.media.example.com/video",
-            tmp_path / "denied",
-            [0],
-            allow_network=True,
-        )
-    assert len(runner.calls) == before
-
-
-@pytest.mark.parametrize(
-    "configured",
-    [
-        "Example.com",
-        " example.com",
-        "example.com ",
-        "*.example.com",
-        "https://example.com",
-        "example.com:443",
-        "127.0.0.1",
-        "localhost",
-        "example..com",
-        ",example.com",
-        "example.com,",
-    ],
-)
-def test_extension_allowlist_configuration_is_strict_and_never_echoed(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    configured: str,
-) -> None:
-    runner = FakeRunner()
-    lookups = _install_tools(monkeypatch, runner)
-    monkeypatch.setenv("VIDEO_EVIDENCE_ALLOWED_HOSTS", configured)
-
-    with pytest.raises(ValueError, match="INVALID_CONFIGURATION") as caught:
-        acquire.pack_url(
-            "https://www.youtube.com/watch?v=abc",
-            tmp_path / "pack",
-            [0],
-            allow_network=True,
-        )
-
-    assert configured not in str(caught.value)
     assert lookups == []
     assert runner.calls == []
 
@@ -486,13 +443,42 @@ def test_downloaded_reference_media_never_reaches_ffmpeg(
 
     with pytest.raises(ValueError, match="UNSAFE_MEDIA_REFERENCE"):
         acquire.pack_url(
-            "https://example.com/video",
+            "https://www.youtube.com/watch?v=abc",
             tmp_path / "pack",
             [0],
             allow_network=True,
         )
 
     assert all(Path(argv[0]).name != "ffmpeg" for argv, _kwargs in runner.calls)
+
+
+def test_url_rejects_oversized_download_before_ffmpeg_and_cleans_temp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    limit = 12
+
+    def download(template: Path, _url: str) -> None:
+        Path(str(template).replace("%(ext)s", "mp4")).write_bytes(b"x" * (limit + 1))
+
+    runner = FakeRunner(download_action=download)
+    _install_tools(monkeypatch, runner)
+    monkeypatch.setattr(acquire, "_MAX_DOWNLOAD_BYTES", limit, raising=False)
+
+    with pytest.raises(
+        ValueError,
+        match=r"^ACQUISITION_FAILED: downloaded source exceeds byte budget$",
+    ) as caught:
+        acquire.pack_url(
+            "https://www.youtube.com/watch?v=abc",
+            tmp_path / "pack",
+            [0],
+            allow_network=True,
+        )
+
+    assert os.fspath(tmp_path) not in str(caught.value)
+    assert _actual_calls(runner, "ffmpeg") == []
+    assert not (tmp_path / "pack").exists()
+    assert all(not root.exists() for root in runner.temp_roots)
 
 
 def test_ctime_only_source_mutation_is_rejected(
@@ -532,6 +518,26 @@ def test_production_supervisor_bounds_stdout_and_stderr(
     assert result.returncode == 0
     assert len(result.stdout.encode()) == 65_536
     assert len(result.stderr.encode()) == 65_536
+
+
+def test_production_supervisor_hard_limits_downloaded_file_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(acquire, "_RUNNER", None, raising=False)
+    destination = tmp_path / "streamed-source.mp4"
+    limit = 1_024
+    script = (
+        "from pathlib import Path; import sys; "
+        "Path(sys.argv[1]).write_bytes(b'x' * 8192)"
+    )
+
+    result = acquire._invoke(
+        [sys.executable, "-c", script, os.fspath(destination)],
+        file_size_limit=limit,
+    )
+
+    assert result.returncode != 0
+    assert destination.stat().st_size <= limit
 
 
 class _TimeoutProcess:
@@ -624,7 +630,7 @@ def test_keep_source_parent_swap_and_restore_publishes_pack_and_source_together(
     monkeypatch.setattr(acquire, "_import_frames_fd", swapping_import)
 
     result = acquire.pack_url(
-        "https://example.com/video",
+        "https://www.youtube.com/watch?v=abc",
         output,
         [0],
         allow_network=True,
@@ -675,7 +681,7 @@ def test_unbound_output_parent_preserves_anchored_pack_and_source_for_audit(
 
     with pytest.raises(ValueError, match="OUTPUT_PARENT_UNBOUND"):
         acquire.pack_url(
-            "https://example.com/video",
+            "https://www.youtube.com/watch?v=abc",
             output,
             [0],
             allow_network=True,
@@ -712,7 +718,7 @@ def test_same_url_with_different_media_has_distinct_opaque_provenance(
         return display_path
 
     monkeypatch.setattr(acquire, "_import_frames_fd", capture)
-    url = "https://example.com/watch?v=private-video-id"
+    url = "https://www.youtube.com/watch?v=private-video-id"
 
     for index in range(2):
         acquire.pack_url(
@@ -810,7 +816,7 @@ def test_url_timestamps_are_validated_before_dependencies_or_subprocesses(
 
     with pytest.raises(ValueError, match="INVALID_INPUT"):
         acquire.pack_url(
-            "https://example.com/video",
+            "https://www.youtube.com/watch?v=abc",
             tmp_path / "pack",
             timestamps,  # type: ignore[arg-type]
             allow_network=True,
@@ -828,7 +834,7 @@ def test_url_network_gate_precedes_dependency_lookup(
 
     with pytest.raises(ValueError, match="NETWORK_DISABLED"):
         acquire.pack_url(
-            "https://example.com/video",
+            "https://www.youtube.com/watch?v=abc",
             tmp_path / "pack",
             [0],
             allow_network=False,
@@ -924,7 +930,7 @@ def test_pack_url_reports_missing_ytdlp_before_ffmpeg(
 
     with pytest.raises(ValueError, match=r"DEPENDENCY_MISSING: yt-dlp$"):
         acquire.pack_url(
-            "https://example.com/video",
+            "https://www.youtube.com/watch?v=abc",
             tmp_path / "pack",
             [0],
             allow_network=True,
@@ -1101,7 +1107,7 @@ def test_local_fd_identity_mutation_fails_before_import_and_cleans_temp(
 def test_pack_url_uses_safe_ytdlp_command_opaque_metadata_and_import_frames(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    url = "https://example.com/watch?v=abc%20def"
+    url = "https://www.youtube.com/watch?v=abc%20def"
     source_bytes = b"downloaded-media"
 
     def download(template: Path, received_url: str) -> None:
@@ -1126,6 +1132,10 @@ def test_pack_url_uses_safe_ytdlp_command_opaque_metadata_and_import_frames(
     expected_prefix = [
         _YT_DLP,
         "--ignore-config",
+        "--no-plugin-dirs",
+        "--no-remote-components",
+        "--use-extractors",
+        "youtube.*,vimeo.*,-generic",
         "--no-playlist",
         "--no-progress",
         "--no-warnings",
@@ -1159,6 +1169,7 @@ def test_pack_url_uses_safe_ytdlp_command_opaque_metadata_and_import_frames(
         option in download_argv
         for option in ("--cookies", "--cookies-from-browser", "--config-locations")
     )
+    assert callable(download_kwargs["preexec_fn"])
     _assert_safe_subprocess_kwargs(download_kwargs, pass_fds=())
 
     extraction_calls = _actual_calls(runner, "ffmpeg")
@@ -1237,7 +1248,7 @@ def test_url_requires_exactly_one_safe_downloaded_regular_file(
 
     with pytest.raises(ValueError, match="ACQUISITION_FAILED") as caught:
         acquire.pack_url(
-            "https://example.com/video",
+            "https://www.youtube.com/watch?v=abc",
             tmp_path / "pack",
             [0],
             allow_network=True,
@@ -1251,7 +1262,7 @@ def test_url_requires_exactly_one_safe_downloaded_regular_file(
 def test_url_subprocess_failure_is_bounded_and_redacts_url_paths_and_controls(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    url = "https://example.com/private-video?id=secret"
+    url = "https://www.youtube.com/watch?v=private-secret"
 
     def private_stderr(argv: list[str]) -> str:
         template = argv[argv.index("--output") + 1]
@@ -1283,7 +1294,7 @@ def test_url_subprocess_failure_is_bounded_and_redacts_url_paths_and_controls(
 def test_subprocess_timeout_has_stable_marker_without_command_or_url(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    url = "https://example.com/private-video?id=secret"
+    url = "https://www.youtube.com/watch?v=private-secret"
     runner = FakeRunner(timeout_tool="yt-dlp")
     _install_tools(monkeypatch, runner)
 
@@ -1365,7 +1376,7 @@ def test_keep_source_preserves_exclusive_fsynced_copy_adjacent_to_pack(
     output = tmp_path / "pack"
 
     acquire.pack_url(
-        "https://example.com/video",
+        "https://www.youtube.com/watch?v=abc",
         output,
         [0],
         allow_network=True,
@@ -1409,7 +1420,7 @@ def test_keep_source_collision_fails_before_import_without_clobbering(
 
     with pytest.raises(ValueError, match="OUTPUT_EXISTS"):
         acquire.pack_url(
-            "https://example.com/video",
+            "https://www.youtube.com/watch?v=abc",
             output,
             [0],
             allow_network=True,
@@ -1449,7 +1460,7 @@ def test_keep_source_copy_failure_removes_owned_partial_and_cleans_temp(
 
     with pytest.raises(ValueError, match="ACQUISITION_FAILED") as caught:
         acquire.pack_url(
-            "https://example.com/video",
+            "https://www.youtube.com/watch?v=abc",
             output,
             [0],
             allow_network=True,
@@ -1483,7 +1494,7 @@ def test_keep_source_failure_cleanup_uses_retained_output_parent_fd(
 
     with pytest.raises(RuntimeError) as caught:
         acquire.pack_url(
-            "https://example.com/video",
+            "https://www.youtube.com/watch?v=abc",
             output,
             [0],
             allow_network=True,

@@ -95,7 +95,11 @@ video-evidence pack-url \
   --json
 ```
 
-The downloader ignores user configuration, does not read browser cookies, accepts one normalized HTTP(S) URL, restricts destinations, and removes temporary source media after sealing. `--keep-source` deliberately preserves a sibling file named like `url-001.source.mp4`; that file is not part of the pack and must never be committed.
+URL acquisition accepts only the built-in public YouTube, YouTube No-Cookie, and Vimeo provider host families. There is no environment-variable or caller-supplied host extension. The `yt-dlp` process ignores user configuration, disables plugins, remote components, and the generic extractor, and does not read browser cookies.
+
+Before launching `yt-dlp`, the tool normalizes the initial HTTP(S) URL, checks that its host belongs to one of those providers, and rejects the request if any current DNS answer is loopback, private, link-local, or otherwise non-global. This is a preflight risk-reduction check, **not** a transport-level SSRF sandbox: it does not pin later DNS answers or inspect every redirect and request made by `yt-dlp`. Provider extraction can contact provider API and media/CDN endpoints. The operating-system, container, firewall, or proxy policy is the authoritative egress boundary; run URL acquisition inside an appropriate network sandbox when that distinction matters.
+
+The download child inherits a 2 GiB per-file hard OS limit, and the completed private download directory receives an independent aggregate byte check before media reaches `ffmpeg`. This does not depend on `Content-Length`, so streamed and unknown-length output is checked too. An over-budget result fails as a sanitized `ACQUISITION_FAILED` and the temporary directory is removed. Normal temporary source media is also removed after sealing. `--keep-source` deliberately preserves a sibling file named like `url-001.source.mp4`; that file is not part of the pack and must never be committed.
 
 ### Verify and generate a handoff
 

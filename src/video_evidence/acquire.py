@@ -13,12 +13,17 @@ import stat
 import subprocess
 import tempfile
 import threading
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from hashlib import sha256
 from pathlib import Path
 from urllib.parse import urlsplit
+
+try:
+    import resource as _resource
+except ImportError:  # pragma: no cover - URL acquisition is POSIX-only
+    _resource = None  # type: ignore[assignment]
 
 from .manifest import MAX_FRAMES
 from .pack import FrameInput, _import_frames_fd, import_frames
@@ -29,6 +34,7 @@ _DNS_TIMEOUT_SECONDS = 5
 _PROCESS_STOP_GRACE_SECONDS = 0.25
 _DRAIN_JOIN_SECONDS = 1
 _MAX_CAPTURE_BYTES = 64 * 1024
+_MAX_DOWNLOAD_BYTES = 2 * 1024 * 1024 * 1024
 _MAX_RECEIPT_CHARS = 240
 _MAX_URL_CHARS = 2_048
 _COPY_CHUNK_BYTES = 1024 * 1024
@@ -239,35 +245,60 @@ def _bounded_result(
     )
 
 
+def _file_size_limiter(max_bytes: int) -> Callable[[], None]:
+    if (
+        not isinstance(max_bytes, int)
+        or isinstance(max_bytes, bool)
+        or max_bytes <= 0
+        or _resource is None
+        or not hasattr(_resource, "RLIMIT_FSIZE")
+    ):
+        raise ValueError("PLATFORM_UNSAFE: hard file-size limits are unavailable")
+
+    def apply_limit() -> None:
+        assert _resource is not None
+        _resource.setrlimit(_resource.RLIMIT_FSIZE, (max_bytes, max_bytes))
+
+    return apply_limit
+
+
 def _invoke(
     args: Sequence[str],
     *,
     pass_fds: tuple[int, ...] = (),
+    file_size_limit: int | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Invoke one bounded command without a shell and supervise its process group."""
     argv = list(args)
+    preexec_fn = (
+        _file_size_limiter(file_size_limit) if file_size_limit is not None else None
+    )
     if _RUNNER is not None:
-        result = _RUNNER(
-            argv,
-            shell=False,
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=_SUBPROCESS_TIMEOUT_SECONDS,
-            pass_fds=pass_fds,
-        )
+        kwargs: dict[str, object] = {
+            "shell": False,
+            "check": False,
+            "capture_output": True,
+            "text": True,
+            "timeout": _SUBPROCESS_TIMEOUT_SECONDS,
+            "pass_fds": pass_fds,
+        }
+        if preexec_fn is not None:
+            kwargs["preexec_fn"] = preexec_fn
+        result = _RUNNER(argv, **kwargs)
         return _bounded_result(result)
 
-    process = subprocess.Popen(
-        argv,
-        shell=False,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        close_fds=True,
-        pass_fds=pass_fds,
-        start_new_session=True,
-    )
+    popen_kwargs: dict[str, object] = {
+        "shell": False,
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "close_fds": True,
+        "pass_fds": pass_fds,
+        "start_new_session": True,
+    }
+    if preexec_fn is not None:
+        popen_kwargs["preexec_fn"] = preexec_fn
+    process = subprocess.Popen(argv, **popen_kwargs)  # type: ignore[arg-type]
     stdout = _BoundedCollector()
     stderr = _BoundedCollector()
     stdout_thread = threading.Thread(
@@ -314,21 +345,52 @@ def _invoke(
     return subprocess.CompletedProcess(argv, returncode, stdout.text(), stderr.text())
 
 
+def _download_budget_exceeded(
+    directory: Path,
+    max_bytes: int,
+    *,
+    command_failed: bool,
+) -> bool:
+    try:
+        entries = list(os.scandir(directory))
+        total = 0
+        reached_hard_limit = False
+        for entry in entries:
+            if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
+                continue
+            size = entry.stat(follow_symlinks=False).st_size
+            total += size
+            reached_hard_limit = reached_hard_limit or size >= max_bytes
+    except OSError:
+        raise ValueError("ACQUISITION_FAILED: download budget cannot be inspected") from None
+    return total > max_bytes or (command_failed and reached_hard_limit)
+
+
 def _run_checked(
     tool: str,
     args: Sequence[str],
     *,
     pass_fds: tuple[int, ...] = (),
     secrets: Sequence[object] = (),
+    download_budget: tuple[Path, int] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     try:
-        result = _invoke(args, pass_fds=pass_fds)
+        result = _invoke(
+            args,
+            pass_fds=pass_fds,
+            file_size_limit=download_budget[1] if download_budget is not None else None,
+        )
     except subprocess.TimeoutExpired:
         raise ValueError(f"ACQUISITION_FAILED: {tool} timed out") from None
     except (OSError, ValueError):
         raise ValueError(f"ACQUISITION_FAILED: {tool} could not be executed") from None
 
-    if not isinstance(result.returncode, int) or result.returncode != 0:
+    failed = not isinstance(result.returncode, int) or result.returncode != 0
+    if download_budget is not None and _download_budget_exceeded(
+        download_budget[0], download_budget[1], command_failed=failed
+    ):
+        raise ValueError("ACQUISITION_FAILED: downloaded source exceeds byte budget")
+    if failed:
         returncode = result.returncode if isinstance(result.returncode, int) else "unknown"
         raise ValueError(
             f"ACQUISITION_FAILED: {tool} exited with return code {returncode}"
@@ -508,46 +570,6 @@ def _validate_url(url: str) -> str:
     return url
 
 
-def _valid_configured_host(value: str) -> bool:
-    if not value or not value.isascii() or value != value.lower():
-        return False
-    if any(character.isspace() or ord(character) < 0x20 for character in value):
-        return False
-    try:
-        ipaddress.ip_address(value)
-    except ValueError:
-        pass
-    else:
-        return False
-    return (
-        "." in value
-        and value != "localhost"
-        and _normalized_host(value) == value
-    )
-
-
-def _allowed_hosts() -> tuple[frozenset[str], frozenset[str]]:
-    exact = set(_DEFAULT_EXACT_HOSTS)
-    suffixes = set(_DEFAULT_SUFFIX_HOSTS)
-    configured = os.environ.get("VIDEO_EVIDENCE_ALLOWED_HOSTS")
-    if configured is None or configured == "":
-        return frozenset(exact), frozenset(suffixes)
-    values = configured.split(",")
-    if any(not value or value != value.strip() for value in values):
-        raise ValueError(
-            "INVALID_CONFIGURATION: VIDEO_EVIDENCE_ALLOWED_HOSTS is invalid"
-        )
-    for value in values:
-        is_suffix = value.startswith(".")
-        host = value[1:] if is_suffix else value
-        if not _valid_configured_host(host):
-            raise ValueError(
-                "INVALID_CONFIGURATION: VIDEO_EVIDENCE_ALLOWED_HOSTS is invalid"
-            )
-        (suffixes if is_suffix else exact).add(host)
-    return frozenset(exact), frozenset(suffixes)
-
-
 def _resolve_with_timeout(hostname: str) -> tuple[object, ...]:
     completed = threading.Event()
     result: dict[str, object] = {}
@@ -587,10 +609,9 @@ def _authorize_url_destination(url: str) -> None:
     else:
         raise ValueError("NETWORK_DESTINATION_DENIED: URL host is not allowed")
 
-    exact, suffixes = _allowed_hosts()
-    if hostname not in exact and not any(
+    if hostname not in _DEFAULT_EXACT_HOSTS and not any(
         hostname == suffix or hostname.endswith(f".{suffix}")
-        for suffix in suffixes
+        for suffix in _DEFAULT_SUFFIX_HOSTS
     ):
         raise ValueError("NETWORK_DESTINATION_DENIED: URL host is not allowed")
 
@@ -1130,6 +1151,10 @@ def pack_url(
             download_args = [
                 yt_dlp,
                 "--ignore-config",
+                "--no-plugin-dirs",
+                "--no-remote-components",
+                "--use-extractors",
+                "youtube.*,vimeo.*,-generic",
                 "--no-playlist",
                 "--no-progress",
                 "--no-warnings",
@@ -1162,6 +1187,7 @@ def pack_url(
                 "yt-dlp",
                 download_args,
                 secrets=(normalized_url, yt_dlp, template, temp_root),
+                download_budget=(download_dir, _MAX_DOWNLOAD_BYTES),
             )
             source, suffix = _resolve_download(temp_root, download_dir)
             ffmpeg_version = _required_version("ffmpeg", ffmpeg)

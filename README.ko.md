@@ -128,9 +128,12 @@ video-evidence pack-url \
 URL 획득 경계:
 
 - 정규화된 단일 HTTP(S) URL만 받습니다.
-- 기본 허용 대상은 YouTube·YouTube No-Cookie·Vimeo 계열 공개 호스트입니다.
-- DNS 결과가 공인(global) 주소인지 확인하며 사설·loopback·link-local 대상으로의 접근을 거부합니다.
-- `yt-dlp` 사용자 설정을 무시하고 브라우저 쿠키를 읽지 않으며 playlist, 부가 메타데이터, thumbnail, subtitle 다운로드를 끕니다.
+- 허용 대상은 코드에 고정된 YouTube·YouTube No-Cookie·Vimeo 계열 공개 호스트뿐입니다. 환경변수나 호출자가 호스트를 추가할 수 없습니다.
+- 초기 호스트의 현재 DNS 결과가 공인(global) 주소인지 확인하며 사설·loopback·link-local 대상으로의 접근을 거부합니다.
+- 이 DNS 확인은 사전 위험 감소 장치이지 전송 계층 SSRF sandbox가 아닙니다. 이후 DNS를 고정하거나 `yt-dlp`의 모든 redirect·요청을 검사하지 않습니다.
+- `yt-dlp`는 공급자 API와 미디어/CDN endpoint에 접속할 수 있습니다. 실제 egress 경계는 운영체제·container·firewall·proxy 정책이며, 엄격한 격리가 필요하면 그 네트워크 경계 안에서 실행해야 합니다.
+- `yt-dlp` 사용자 설정을 무시하고 plugin·remote component·generic extractor를 끄며, 브라우저 쿠키를 읽지 않고 playlist, 부가 메타데이터, thumbnail, subtitle 다운로드를 끕니다.
+- 다운로드 자식 프로세스에는 파일당 2 GiB OS hard limit를 적용하고, 종료 뒤 private 다운로드 디렉터리의 총 바이트를 별도로 확인한 다음에만 `ffmpeg`로 넘깁니다. `Content-Length`가 없는 stream도 같은 검사를 받습니다. 초과 시 경로를 노출하지 않는 `ACQUISITION_FAILED`로 실패하고 임시 파일을 정리합니다.
 - 다운로드 소스는 private 임시 디렉터리에 두고 정상 봉인 뒤 삭제합니다.
 - manifest에는 원본 URL 대신 URL과 미디어 digest에서 파생된 `url:sha256:...` locator를 기록합니다.
 
@@ -275,6 +278,9 @@ MCP의 모든 도구 스키마는 추가 인자를 닫고, 경로·텍스트·�
 
 - 기본 상태에서는 네트워크가 꺼져 있습니다.
 - CLI URL 작업은 `--allow-network`, MCP URL 작업은 정확한 `VIDEO_EVIDENCE_ALLOW_NETWORK=1`이 필요합니다.
+- URL 입력은 코드에 고정된 YouTube·YouTube No-Cookie·Vimeo 계열로 제한되며 custom host와 generic `yt-dlp` extractor는 허용하지 않습니다.
+- 초기 DNS 검사는 전송 sandbox가 아닙니다. `yt-dlp`가 공급자·CDN endpoint에 접속할 수 있으므로 실제 egress 통제는 OS/container/network 정책이 담당합니다.
+- URL 다운로드에는 파일당 2 GiB 자식 프로세스 제한과 완료 출력 총 바이트 검사를 함께 적용합니다.
 - 로컬/URL 획득은 원본 경로나 URL 대신 digest 기반 locator를 기록합니다.
 - 수동 import의 `--source-locator`도 opaque·비절대 값만 허용합니다.
 - subprocess는 argument array, timeout, 제한된 stdout/stderr를 사용하고 shell을 열지 않습니다.
