@@ -10,7 +10,7 @@ import sys
 import unicodedata
 from collections.abc import Callable, Sequence
 from datetime import datetime, timezone
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 from typing import Any, TypeVar
 
 from . import __version__
@@ -19,7 +19,13 @@ from .acquire import pack_local as core_pack_local
 from .acquire import pack_url as core_pack_url
 from .errors import CliInputError, classify_exception
 from .handoff import generate_handoff as core_generate_handoff
-from .manifest import MAX_FRAMES, verify_pack as core_verify_pack
+from .manifest import (
+    MAX_FRAMES,
+    SOURCE_LOCATOR_MAX_CHARS,
+    SOURCE_LOCATOR_PATTERN,
+    validate_source_locator,
+    verify_pack as core_verify_pack,
+)
 from .pack import FrameInput, import_frames as core_import_frames
 
 
@@ -44,12 +50,17 @@ _RFC3339 = re.compile(
     r"[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?"
     r"(?:Z|[+-][0-9]{2}:[0-9]{2})"
 )
-_WINDOWS_ABSOLUTE = re.compile(r"^[A-Za-z]:[\\/]")
 _MISSING_SDK_LINE = "DEPENDENCY_MISSING: install video-evidence-kit[mcp]\n"
 _CallableT = TypeVar("_CallableT", bound=Callable[..., object])
 
 _PATH_SCHEMA = {"type": "string", "minLength": 1, "maxLength": _MAX_PATH_CHARS}
 _TEXT_SCHEMA = {"type": "string", "minLength": 1, "maxLength": _MAX_TEXT_CHARS}
+_SOURCE_LOCATOR_SCHEMA = {
+    "type": "string",
+    "minLength": 1,
+    "maxLength": SOURCE_LOCATOR_MAX_CHARS,
+    "pattern": SOURCE_LOCATOR_PATTERN,
+}
 _TIMESTAMPS_SCHEMA = {
     "type": "array",
     "items": {"type": "integer", "minimum": 0},
@@ -117,7 +128,7 @@ _TOOL_INPUT_SCHEMAS: dict[str, dict[str, Any]] = {
             },
             "output_dir": _PATH_SCHEMA,
             "pack_id": _TEXT_SCHEMA,
-            "source_locator": _TEXT_SCHEMA,
+            "source_locator": _SOURCE_LOCATOR_SCHEMA,
             "created_at": {
                 "anyOf": [_TEXT_SCHEMA, {"type": "null"}],
                 "default": None,
@@ -298,14 +309,10 @@ def _parse_pack_id(value: object) -> str:
 
 def _parse_source_locator(value: object) -> str:
     text = _bounded_text(value, "source_locator")
-    if (
-        text.casefold().startswith("file:")
-        or text.startswith(("/", "\\"))
-        or PureWindowsPath(text).is_absolute()
-        or _WINDOWS_ABSOLUTE.match(text) is not None
-    ):
-        _invalid("source_locator must be opaque and non-absolute")
-    return text
+    try:
+        return validate_source_locator(text)
+    except ValueError:
+        _invalid("source_locator must use opaque identifier syntax")
 
 
 def _current_utc_rfc3339() -> str:

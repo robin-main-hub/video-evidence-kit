@@ -15,7 +15,7 @@ On `command not found`, use the checkout's `.venv/bin/video-evidence`; otherwise
 
 1. Run `video-evidence doctor` and inspect missing dependencies.
 2. Choose exactly one acquisition path:
-   - Existing PNG frames: run `video-evidence import-frames` with an opaque, non-absolute source locator and one timestamp per frame.
+   - Existing PNG frames: run `video-evidence import-frames` with a constrained opaque source locator such as `fixture:review-001` or `source:sha256:<8-64 lowercase hex>` and one timestamp per frame.
    - Local video: run `video-evidence pack-local` with explicit timestamps.
    - Authorized URL: run `video-evidence pack-url` with explicit timestamps and `--allow-network`. Network access is off by default.
 3. Run `video-evidence verify <PACK_DIR>` after creation and immediately before use. Stop unless it succeeds.
@@ -70,4 +70,4 @@ video-evidence handoff <PACK_DIR> --output <HANDOFF.md>
 - Reusing an unverified ad-hoc folder: import it through the CLI instead.
 - Treating a successful download as verified evidence: require `verify` success.
 - Enabling URL access implicitly: require `--allow-network` for CLI or the exact MCP environment gate.
-- Passing private absolute paths as source locators: use an opaque identifier.
+- Passing paths, URLs, query/fragment data, userinfo, or secret-labeled values as source locators: use a lowercase opaque token or namespace/token identifier.

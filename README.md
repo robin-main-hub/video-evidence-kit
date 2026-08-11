@@ -55,7 +55,7 @@ All timestamps must be unique and strictly increasing. The CLI accepts integer m
 
 ### Seal existing PNG frames
 
-Use an opaque, non-absolute source locator. Do not put a local path, credential, cookie, or private URL in the manifest.
+Use an opaque source locator. Accepted forms are a lowercase bare token, `<namespace>:<token>`, or `<namespace>:sha256:<8-64 lowercase hex>`; for example `fixture:forward-green-001` or `source:sha256:3a25b5f0`. Tokens use only lowercase letters, digits, `.`, `_`, and `-`, while namespaces use lowercase letters, digits, and `-`. URL/path syntax, `..`, percent escapes, query or fragment delimiters, userinfo, URL-scheme namespaces, and secret-labeled components are rejected. Never put a path, credential, cookie, or private URL in the manifest.
 
 ```bash
 video-evidence import-frames \
@@ -186,7 +186,10 @@ The kit verifies pack integrity and provenance fields. It cannot prove that an u
 
 - Network access is denied by default.
 - URL acquisition requires `--allow-network` in the CLI or exact `VIDEO_EVIDENCE_ALLOW_NETWORK=1` for the MCP process.
-- Manifest locators are opaque and non-absolute; local paths and raw URLs are not serialized by local/URL acquisition.
+- URL input is fixed to the built-in YouTube/YouTube No-Cookie/Vimeo provider families; custom hosts and the generic `yt-dlp` extractor are not enabled.
+- Initial-host DNS screening is not a transport sandbox. `yt-dlp` can contact provider/CDN endpoints, so OS or network policy remains the real egress control.
+- URL downloads use a 2 GiB child-process file limit plus a completed-output byte check before extraction.
+- Manifest locators use the constrained opaque grammar above; paths, raw URLs, query/fragment data, userinfo-like values, and secret-labeled components are rejected.
 - Subprocesses use argument arrays, bounded output, timeouts, and no shell.
 - Existing final, staging, quarantine, handoff, and retained-source destinations fail closed instead of being overwritten.
 - Staging is promoted only after self-verification; suspicious failures are preserved for audit when safe.

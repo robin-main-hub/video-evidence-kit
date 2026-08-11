@@ -76,7 +76,7 @@ def _make_pack(
             "created_at": "2026-08-11T01:02:03Z",
             "source": {
                 "type": "local_video",
-                "locator": "private/source-video.mp4",
+                "locator": "source:handoff-fixture",
                 "acquisition_method": "synthetic-test",
                 "tools": {"video-evidence-kit": "0.1.0"},
             },

@@ -10,7 +10,7 @@ import sys
 import unicodedata
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 from typing import Callable, NoReturn, TextIO, TypeVar
 
 from . import __version__
@@ -22,7 +22,7 @@ from .errors import (
     exception_marker,
 )
 from .handoff import generate_handoff
-from .manifest import verify_pack
+from .manifest import validate_source_locator, verify_pack
 from .pack import FrameInput, import_frames
 from .timecode import parse_timecode
 
@@ -37,7 +37,6 @@ _COMMANDS = (
 )
 _INTEGER_TIMESTAMP = re.compile(r"[0-9]+")
 _PACK_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
-_WINDOWS_ABSOLUTE = re.compile(r"^[A-Za-z]:[\\/]")
 _RFC3339 = re.compile(
     r"[0-9]{4}-[0-9]{2}-[0-9]{2}T"
     r"[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?"
@@ -211,15 +210,10 @@ def _parse_pack_id(value: str) -> str:
 
 
 def _parse_source_locator(value: str) -> str:
-    if (
-        not _valid_cli_text(value)
-        or value.casefold().startswith("file:")
-        or value.startswith(("/", "\\"))
-        or PureWindowsPath(value).is_absolute()
-        or _WINDOWS_ABSOLUTE.match(value) is not None
-    ):
-        _invalid_input("source-locator must be opaque and non-absolute")
-    return value
+    try:
+        return validate_source_locator(value)
+    except ValueError:
+        _invalid_input("source-locator must use opaque identifier syntax")
 
 
 def _parse_acquisition_method(value: str) -> str:

@@ -16,7 +16,12 @@ from itertools import islice
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
-from .png import read_png_dimensions
+from .png import (
+    MAX_PNG_DIMENSION,
+    MAX_PNG_FILE_BYTES,
+    read_png_dimensions,
+    validate_png_reader,
+)
 from .timecode import format_timecode
 
 
@@ -63,8 +68,22 @@ _CREATED_AT_PATTERN = re.compile(
 )
 _SHA256_PATTERN = re.compile(r"[0-9a-f]{64}")
 _ASCII_CONTROL_PATTERN = re.compile(r"[\x00-\x1f\x7f]")
-_MAX_PNG_DIMENSION = 0x7FFF_FFFF
-_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+_SOURCE_LOCATOR_SENSITIVE_COMPONENT = (
+    r"(?:auth|authorization|bearer|cookie|cookies|credential|credentials|key|"
+    r"ghp|pass|passwd|password|pat|pk|pwd|rk|secret|secrets|session|sk|token|"
+    r"tokens|userinfo|xoxa|xoxb|xoxp|xoxr|xoxs)"
+)
+SOURCE_LOCATOR_PATTERN = (
+    r"^(?!.*\.\.)"
+    r"(?!(?:data|file|ftp|ftps|http|https|mailto|sftp|ssh|ws|wss):)"
+    rf"(?!{_SOURCE_LOCATOR_SENSITIVE_COMPONENT}(?:$|[:._-]))"
+    rf"(?!.*[:._-]{_SOURCE_LOCATOR_SENSITIVE_COMPONENT}(?:$|[:._-]))"
+    r"(?:[a-z0-9][a-z0-9._-]{0,127}|"
+    r"[a-z][a-z0-9-]{0,31}:"
+    r"(?:[a-z0-9][a-z0-9._-]{0,127}|sha256:[0-9a-f]{8,64}))$"
+)
+SOURCE_LOCATOR_MAX_CHARS = 161
+_SOURCE_LOCATOR_PATTERN = re.compile(SOURCE_LOCATOR_PATTERN)
 _StatSignature = tuple[int, int, int, int, int, int]
 
 
@@ -146,17 +165,23 @@ def _is_utc_rfc3339(value: object) -> bool:
     return parsed.utcoffset() is not None and parsed.utcoffset().total_seconds() == 0
 
 
+def validate_source_locator(value: object) -> str:
+    """Return a canonical opaque locator or raise a sanitized ``ValueError``."""
+    if (
+        not isinstance(value, str)
+        or len(value) > SOURCE_LOCATOR_MAX_CHARS
+        or _SOURCE_LOCATOR_PATTERN.fullmatch(value) is None
+    ):
+        raise ValueError("source locator must use opaque identifier syntax")
+    return value
+
+
 def _is_safe_source_locator(value: object) -> bool:
-    if not _is_nonempty_string(value):
+    try:
+        validate_source_locator(value)
+    except ValueError:
         return False
-    assert isinstance(value, str)
-    if value.casefold().startswith("file:"):
-        return False
-    if value.startswith(("/", "\\")):
-        return False
-    if PureWindowsPath(value).is_absolute():
-        return False
-    return not re.match(r"^[A-Za-z]:[\\/]", value)
+    return True
 
 
 def _has_symlink_component(pack_root: Path, relative_path: PurePosixPath) -> bool:
@@ -239,8 +264,12 @@ def _copy_source(source_value: object) -> dict[str, object]:
     tools = source_value.get("tools")
     if source_type not in _SOURCE_TYPES:
         raise ValueError("metadata source type is invalid")
-    if not _is_safe_source_locator(locator):
-        raise ValueError("metadata source locator must not be an absolute local path")
+    try:
+        locator = validate_source_locator(locator)
+    except ValueError:
+        raise ValueError(
+            "metadata source locator must use opaque identifier syntax"
+        ) from None
     if not _is_nonempty_string(acquisition_method):
         raise ValueError("metadata acquisition method must be nonempty")
     if not isinstance(tools, Mapping) or not all(
@@ -662,18 +691,6 @@ def _stat_identity(value: os.stat_result) -> _StatSignature:
     )
 
 
-def _png_dimensions_from_header(header: bytes) -> tuple[int, int]:
-    if len(header) < 33 or header[:8] != _PNG_SIGNATURE:
-        raise ValueError("invalid or truncated PNG signature")
-    if int.from_bytes(header[8:12], "big") != 13 or header[12:16] != b"IHDR":
-        raise ValueError("PNG first chunk must be a 13-byte IHDR")
-    width = int.from_bytes(header[16:20], "big")
-    height = int.from_bytes(header[20:24], "big")
-    if not (1 <= width <= _MAX_PNG_DIMENSION and 1 <= height <= _MAX_PNG_DIMENSION):
-        raise ValueError("PNG dimensions are invalid")
-    return width, height
-
-
 def _open_relative_regular(
     root_fd: int,
     relative_path: PurePosixPath,
@@ -778,26 +795,59 @@ def _read_declared_snapshot(
             return None
 
         digest = sha256()
-        header = bytearray()
         byte_count = 0
-        while True:
-            chunk = os.read(file_fd, 1024 * 1024)
-            if not chunk:
-                break
-            byte_count += len(chunk)
-            digest.update(chunk)
-            if len(header) < 33:
-                header.extend(chunk[: 33 - len(header)])
-        after = os.fstat(file_fd)
-        if _stat_identity(after) != identity or byte_count != before.st_size:
-            _error(errors, "DECLARED_FILE_MUTATION", f"{subject} changed while verifying")
-            return None
         png_dimensions = None
+        skip_snapshot = False
         if code_prefix == "FRAME":
+            buffered = bytearray()
+            reached_eof = False
+
+            def read_and_hash(size: int) -> bytes:
+                nonlocal byte_count, reached_eof
+                while len(buffered) < size and not reached_eof:
+                    chunk = os.read(file_fd, 1024 * 1024)
+                    if not chunk:
+                        reached_eof = True
+                        break
+                    byte_count += len(chunk)
+                    digest.update(chunk)
+                    buffered.extend(chunk)
+                result = bytes(buffered[:size])
+                del buffered[:size]
+                return result
+
             try:
-                png_dimensions = _png_dimensions_from_header(bytes(header))
+                png_dimensions = validate_png_reader(
+                    read_and_hash, file_size=before.st_size
+                )
             except ValueError as exc:
                 _error(errors, "FRAME_PNG", f"{subject} is not a readable PNG: {exc}")
+                if before.st_size > MAX_PNG_FILE_BYTES:
+                    skip_snapshot = True
+                else:
+                    while not reached_eof:
+                        chunk = os.read(file_fd, 1024 * 1024)
+                        if not chunk:
+                            reached_eof = True
+                            break
+                        byte_count += len(chunk)
+                        digest.update(chunk)
+        else:
+            while True:
+                chunk = os.read(file_fd, 1024 * 1024)
+                if not chunk:
+                    break
+                byte_count += len(chunk)
+                digest.update(chunk)
+        after = os.fstat(file_fd)
+        if _stat_identity(after) != identity:
+            _error(errors, "DECLARED_FILE_MUTATION", f"{subject} changed while verifying")
+            return None
+        if skip_snapshot:
+            return None
+        if byte_count != before.st_size:
+            _error(errors, "DECLARED_FILE_MUTATION", f"{subject} changed while verifying")
+            return None
         snapshot = _FileSnapshot(
             identity=identity,
             byte_count=byte_count,
@@ -1087,7 +1137,7 @@ def _validate_source(value: object, errors: list[str]) -> None:
         _error(
             errors,
             "SOURCE_LOCATOR",
-            "source locator must be nonempty and must not be an absolute local path",
+            "source locator must use opaque identifier syntax",
         )
     if not _is_nonempty_string(source.get("acquisition_method")):
         _error(
@@ -1238,10 +1288,10 @@ def _validate_frames(
             declared.add(label)
 
         width = frame.get("width")
-        if not _is_int(width) or not 1 <= width <= _MAX_PNG_DIMENSION:
+        if not _is_int(width) or not 1 <= width <= MAX_PNG_DIMENSION:
             _error(errors, "FRAME_WIDTH", f"frame {index} width is invalid")
         height = frame.get("height")
-        if not _is_int(height) or not 1 <= height <= _MAX_PNG_DIMENSION:
+        if not _is_int(height) or not 1 <= height <= MAX_PNG_DIMENSION:
             _error(errors, "FRAME_HEIGHT", f"frame {index} height is invalid")
         byte_count = frame.get("bytes")
         if not _is_int(byte_count) or byte_count < 0:

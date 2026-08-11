@@ -26,8 +26,31 @@ SCHEMA_PATH = (
 )
 LOCATOR_CASES = [
     ("synthetic-fixtures", True),
-    ("relative/video file.mp4", True),
-    ("https://example.com/watch?v=1", True),
+    ("fixture:forward-green-001", True),
+    ("source:sha256:" + "a" * 64, True),
+    ("local:sha256:" + "b" * 16, True),
+    ("url:sha256:" + "c" * 8, True),
+    ("evidence-source:sha256:" + "d" * 64, True),
+    ("archive:provider-neutral_001.v2", True),
+    ("relative/video file.mp4", False),
+    ("relative\\video.mp4", False),
+    ("https://example.com/watch?v=1", False),
+    ("https:example.com", False),
+    ("source:../private", False),
+    ("source:opaque..private", False),
+    ("source:%2e%2e%2fprivate", False),
+    ("source:item?token=value", False),
+    ("source:item#fragment", False),
+    ("user:password@example", False),
+    ("token:abc12345", False),
+    ("source:secret-value", False),
+    ("sk-proj-abc12345", False),
+    ("source:ghp_abcdefghijklmnopqrstuvwxyz", False),
+    ("source:xoxb-privatevalue", False),
+    ("github-pat:privatevalue", False),
+    ("file:opaque-source", False),
+    ("Fixture:forward-green-001", False),
+    ("source:sha256:abc", False),
     (" synthetic-fixtures", False),
     ("synthetic-fixtures ", False),
     ("synthetic\nfixtures", False),
@@ -228,6 +251,53 @@ def test_build_manifest_derives_values_and_verify_pack_accepts_valid_pack(
         manifest_sha256=sha256_file(pack_root / "manifest.json"),
     )
     report.raise_for_errors()
+
+
+def test_build_manifest_rejects_ihdr_only_fake_png(tmp_path: Path) -> None:
+    pack_root = tmp_path / "pack"
+    frame_path = pack_root / "frames" / "fake.png"
+    frame_path.parent.mkdir(parents=True)
+    ihdr_data = struct.pack(">IIBBBBB", 2, 3, 8, 6, 0, 0, 0)
+    frame_path.write_bytes(
+        b"\x89PNG\r\n\x1a\n"
+        + struct.pack(">I", 13)
+        + b"IHDR"
+        + ihdr_data
+        + b"\x00\x00\x00\x00"
+    )
+
+    with pytest.raises(ValueError, match="PNG|CRC|IDAT|IEND"):
+        build_manifest(
+            pack_root,
+            _metadata(),
+            [{"path": "frames/fake.png", "timestamp_ms": 1_000}],
+        )
+
+    assert not (pack_root / "manifest.json").exists()
+
+
+def test_verify_pack_rejects_ihdr_only_fake_png_even_when_manifest_matches(
+    tmp_path: Path,
+) -> None:
+    pack_root, _ = _make_pack(tmp_path)
+    frame_path = pack_root / "frames" / "first.png"
+    ihdr_data = struct.pack(">IIBBBBB", 2, 3, 8, 6, 0, 0, 0)
+    frame_path.write_bytes(
+        b"\x89PNG\r\n\x1a\n"
+        + struct.pack(">I", 13)
+        + b"IHDR"
+        + ihdr_data
+        + b"\x00\x00\x00\x00"
+    )
+
+    def match_fake_bytes(manifest: dict[str, object]) -> None:
+        frame = manifest["frames"][0]
+        frame["bytes"] = frame_path.stat().st_size
+        frame["sha256"] = hashlib.sha256(frame_path.read_bytes()).hexdigest()
+
+    _mutate_manifest(pack_root, match_fake_bytes)
+
+    _assert_error(verify_pack(pack_root), "FRAME_PNG")
 
 
 def test_build_manifest_accepts_absolute_input_paths_but_serializes_relatives(
@@ -1391,9 +1461,14 @@ def test_verify_pack_is_nonthrowing_for_malformed_types(
         "C:\\Users\\example\\video.mp4",
         "\\\\server\\share\\video.mp4",
         "file:///private/tmp/video.mp4",
+        "relative/private-video.mp4",
+        "https://example.invalid/watch?token=private",
+        "source:../private",
+        "source:item#fragment",
+        "token:private-value",
     ],
 )
-def test_verify_pack_rejects_absolute_source_locators(
+def test_verify_pack_rejects_nonopaque_source_locators(
     tmp_path: Path, locator: str
 ) -> None:
     pack_root, _ = _make_pack(tmp_path)

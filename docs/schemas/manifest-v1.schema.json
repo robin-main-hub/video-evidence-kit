@@ -106,7 +106,8 @@
         },
         "locator": {
           "minLength": 1,
-          "pattern": "^(?!\\s)(?![\\s\\S]*\\s$)(?![\\s\\S]*[\\u0000-\\u001F\\u007F])(?!(?:/|\\\\|[A-Za-z]:[\\\\/]|[Ff][Ii][Ll][Ee]:))[\\s\\S]+$",
+          "maxLength": 161,
+          "pattern": "^(?!.*\\.\\.)(?!(?:data|file|ftp|ftps|http|https|mailto|sftp|ssh|ws|wss):)(?!(?:auth|authorization|bearer|cookie|cookies|credential|credentials|key|ghp|pass|passwd|password|pat|pk|pwd|rk|secret|secrets|session|sk|token|tokens|userinfo|xoxa|xoxb|xoxp|xoxr|xoxs)(?:$|[:._-]))(?!.*[:._-](?:auth|authorization|bearer|cookie|cookies|credential|credentials|key|ghp|pass|passwd|password|pat|pk|pwd|rk|secret|secrets|session|sk|token|tokens|userinfo|xoxa|xoxb|xoxp|xoxr|xoxs)(?:$|[:._-]))(?:[a-z0-9][a-z0-9._-]{0,127}|[a-z][a-z0-9-]{0,31}:(?:[a-z0-9][a-z0-9._-]{0,127}|sha256:[0-9a-f]{8,64}))$",
           "type": "string"
         },
         "tools": {

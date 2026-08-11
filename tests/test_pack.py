@@ -175,6 +175,30 @@ def test_import_frames_is_deterministic_across_output_locations(tmp_path: Path) 
     ).read_bytes()
 
 
+@pytest.mark.parametrize(
+    "locator",
+    [
+        "https://example.invalid/private?token=value",
+        "relative/private-video.mp4",
+        "source:../private",
+        "source:item#fragment",
+        "token:private-value",
+    ],
+)
+def test_import_frames_rejects_nonopaque_source_locator_before_artifacts(
+    tmp_path: Path, locator: str
+) -> None:
+    metadata = _metadata()
+    metadata["source"] = {**metadata["source"], "locator": locator}
+    output = tmp_path / "sealed-pack"
+
+    with pytest.raises(ValueError, match="opaque identifier syntax") as caught:
+        import_frames([_single_input(tmp_path)], output, metadata)
+
+    assert locator not in str(caught.value)
+    _assert_no_import_paths(output)
+
+
 def test_private_fd_import_matches_public_import_and_keeps_caller_fd_open(
     tmp_path: Path,
 ) -> None:

@@ -93,7 +93,7 @@ transcript/<optional file>
 `manifest.json` records:
 
 - schema version and pack ID
-- source type and redacted source locator
+- source type and a constrained opaque locator: lowercase bare token, `<namespace>:<token>`, or `<namespace>:sha256:<8-64 lowercase hex>`; path/URL syntax and secret-labeled components are invalid
 - requested interval
 - acquisition method and tool versions
 - ordered frame IDs, timestamps, relative filenames, dimensions, bytes, and SHA-256

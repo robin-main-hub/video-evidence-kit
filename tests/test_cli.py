@@ -540,6 +540,11 @@ def test_exact_core_invalid_input_marker_is_wrapped_as_typed_cli_input_error(
     [
         ["--pack-id", "unsafe pack id"],
         ["--source-locator", "/Users/private/source.png"],
+        ["--source-locator", "https://example.invalid/watch?token=private"],
+        ["--source-locator", "relative/private-video.mp4"],
+        ["--source-locator", "source:../private"],
+        ["--source-locator", "source:item#fragment"],
+        ["--source-locator", "token:private-value"],
         ["--acquisition-method", " surrounding whitespace "],
     ],
 )
@@ -582,6 +587,7 @@ def test_cli_owned_import_metadata_validation_uses_typed_input_errors(
 
     payload = _read_json_output(capsys)
     assert payload["error"]["code"] == "INVALID_INPUT"
+    assert extra[1] not in payload["error"]["message"]
     assert called is False
 
 
@@ -858,7 +864,7 @@ def test_domain_errors_redact_inline_recognized_option_values_in_all_formats(
 ) -> None:
     private_values = (
         "inline-output-secret",
-        "inline-source-secret",
+        "inline-source-private",
         "inline-frame-secret.png",
         "inline-tool-secret",
         "inline-pack-secret",
@@ -875,7 +881,7 @@ def test_domain_errors_redact_inline_recognized_option_values_in_all_formats(
         "import-frames",
         "--output=inline-output-secret",
         "--pack-id=inline-pack-secret",
-        "--source-locator=inline-source-secret",
+        "--source-locator=inline-source-private",
         "--acquisition-method=inline-method-secret",
         "--frame=1000=inline-frame-secret.png",
         "--tool=extractor=inline-tool-secret",

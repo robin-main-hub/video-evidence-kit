@@ -4,6 +4,7 @@ import asyncio
 import importlib
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -341,12 +342,23 @@ def test_import_frames_rejects_reserved_version_override(
     assert called is False
 
 
-def test_import_frames_rejects_absolute_source_locator_forgery_without_echo(
+@pytest.mark.parametrize(
+    "secret_source",
+    [
+        "/private/customer/source.mp4",
+        "https://example.invalid/watch?token=private",
+        "relative/private-video.mp4",
+        "source:../private",
+        "source:item#fragment",
+        "token:private-value",
+    ],
+)
+def test_import_frames_rejects_nonopaque_source_locator_without_echo(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    secret_source: str,
 ) -> None:
     module = _module()
-    secret_source = "/private/customer/source.mp4"
     called = False
 
     def forbidden(*_args: object, **_kwargs: object) -> Path:
@@ -982,6 +994,22 @@ def test_sdk_list_tools_exposes_closed_exact_input_schemas() -> None:
         assert timestamp_schema["items"] == {"type": "integer", "minimum": 0}
         assert timestamp_schema["minItems"] == 1
         assert timestamp_schema["maxItems"] == 999
+
+    locator_schema = schemas["video_evidence_import_frames"]["properties"][
+        "source_locator"
+    ]
+    assert locator_schema["maxLength"] == 161
+    locator_pattern = locator_schema["pattern"]
+    assert re.fullmatch(locator_pattern, "fixture:forward-green-001")
+    assert re.fullmatch(locator_pattern, "source:sha256:" + "a" * 64)
+    for invalid in (
+        "https://example.invalid/watch?token=private",
+        "relative/private-video.mp4",
+        "source:../private",
+        "source:item#fragment",
+        "token:private-value",
+    ):
+        assert not re.fullmatch(locator_pattern, invalid)
 
     frames_schema = schemas["video_evidence_import_frames"]["properties"]["frames"]
     assert frames_schema["type"] == "array"

@@ -90,7 +90,7 @@ video-evidence import-frames \
 
 - `--output`: 아직 존재하지 않는 최종 팩 디렉터리입니다.
 - `--pack-id`: 영문자·숫자로 시작하고 영문자·숫자·점·밑줄·하이픈만 쓰는 안전한 ID입니다.
-- `--source-locator`: 출처를 구분할 opaque ID입니다. 절대경로, `file:` URL, 자격정보, 쿠키, 원본 비공개 URL을 넣지 마십시오.
+- `--source-locator`: 출처를 구분할 opaque ID입니다. 허용 형식은 소문자 bare token, `<namespace>:<token>`, `<namespace>:sha256:<소문자 16진수 8~64자>`입니다. 예: `fixture:forward-green-001`, `source:sha256:3a25b5f0`. token은 소문자·숫자·점·밑줄·하이픈, namespace는 소문자·숫자·하이픈만 씁니다. 경로/URL 문법, `..`, 퍼센트 인코딩, query/fragment, userinfo, URL scheme namespace, secret 표지 성분은 거부됩니다.
 - `--frame TIMESTAMP=PATH`: PNG 한 장과 타임스탬프를 묶습니다. 입력 순서가 manifest의 정본 순서가 됩니다.
 - `--tool NAME=VERSION`: 상류 추출 도구와 버전을 추가합니다. `video-evidence` 자체 버전은 코어가 자동 기록합니다.
 - `--created-at`: 재현 가능한 봉인이 필요할 때 timezone이 포함된 RFC3339 시각을 명시합니다.
@@ -282,7 +282,7 @@ MCP의 모든 도구 스키마는 추가 인자를 닫고, 경로·텍스트·�
 - 초기 DNS 검사는 전송 sandbox가 아닙니다. `yt-dlp`가 공급자·CDN endpoint에 접속할 수 있으므로 실제 egress 통제는 OS/container/network 정책이 담당합니다.
 - URL 다운로드에는 파일당 2 GiB 자식 프로세스 제한과 완료 출력 총 바이트 검사를 함께 적용합니다.
 - 로컬/URL 획득은 원본 경로나 URL 대신 digest 기반 locator를 기록합니다.
-- 수동 import의 `--source-locator`도 opaque·비절대 값만 허용합니다.
+- 수동 import의 `--source-locator`도 제한된 opaque 문법만 허용하며 경로·URL·query/fragment·userinfo·secret 표지 성분을 거부합니다.
 - subprocess는 argument array, timeout, 제한된 stdout/stderr를 사용하고 shell을 열지 않습니다.
 - 최종 출력, sibling staging, quarantine, handoff, retained source가 이미 있으면 덮어쓰지 않고 실패합니다.
 - staging은 자체검증을 통과한 뒤에만 원자적으로 승격합니다. 안전한 경우 실패 staging을 감사용 이름으로 보존합니다.

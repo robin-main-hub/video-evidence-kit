@@ -7,20 +7,17 @@ import errno
 import os
 import platform
 import stat
-import zlib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from .manifest import MAX_DECLARED_TOTAL_BYTES, MAX_FRAMES
+from .manifest import MAX_FRAMES
 from .manifest import _build_manifest_fd as build_manifest
 from .manifest import _verify_pack_fd as verify_pack
+from .manifest import validate_source_locator
+from .png import validate_png_file_descriptor
 
 
-_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
-_MAX_PNG_DIMENSION = 0x7FFF_FFFF
-_MAX_PNG_CHUNK_BYTES = 256 * 1024 * 1024
-_MAX_PNG_CHUNKS = 100_000
 _COPY_CHUNK_BYTES = 1024 * 1024
 _RENAME_NOREPLACE = 1
 _RENAME_EXCL = 0x00000004
@@ -119,92 +116,8 @@ def _open_child_directory(directory_fd: int, name: str) -> tuple[int, os.stat_re
     return descriptor, opened
 
 
-def _read_exact(descriptor: int, size: int, description: str) -> bytes:
-    chunks: list[bytes] = []
-    remaining = size
-    while remaining:
-        chunk = os.read(descriptor, remaining)
-        if not chunk:
-            raise ValueError(f"truncated PNG {description}")
-        chunks.append(chunk)
-        remaining -= len(chunk)
-    return b"".join(chunks)
-
-
 def _validate_png_descriptor(descriptor: int) -> None:
-    opened = os.fstat(descriptor)
-    if opened.st_size > MAX_DECLARED_TOTAL_BYTES:
-        raise ValueError("PNG exceeds the evidence-pack byte budget")
-    os.lseek(descriptor, 0, os.SEEK_SET)
-    signature = _read_exact(descriptor, len(_PNG_SIGNATURE), "signature")
-    if signature != _PNG_SIGNATURE:
-        raise ValueError("invalid PNG signature")
-
-    seen_ihdr = False
-    seen_idat = False
-    chunk_count = 0
-    while True:
-        chunk_count += 1
-        if chunk_count > _MAX_PNG_CHUNKS:
-            raise ValueError("PNG contains too many chunks")
-        chunk_header = _read_exact(descriptor, 8, "chunk header")
-        chunk_length = int.from_bytes(chunk_header[:4], "big")
-        chunk_type = chunk_header[4:]
-        if chunk_length > _MAX_PNG_CHUNK_BYTES:
-            raise ValueError("PNG chunk length exceeds the bounded import limit")
-        if not all(
-            ord("A") <= value <= ord("Z") or ord("a") <= value <= ord("z")
-            for value in chunk_type
-        ):
-            raise ValueError("PNG chunk type must contain ASCII letters")
-        if chunk_count == 1 and (chunk_type != b"IHDR" or chunk_length != 13):
-            raise ValueError("PNG first chunk must be a 13-byte IHDR")
-        if chunk_type == b"IHDR" and seen_ihdr:
-            raise ValueError("PNG must contain exactly one IHDR")
-        if chunk_type == b"IEND" and chunk_length != 0:
-            raise ValueError("PNG IEND chunk must have zero length")
-
-        checksum = zlib.crc32(chunk_type)
-        ihdr_data = bytearray()
-        remaining = chunk_length
-        while remaining:
-            data = _read_exact(
-                descriptor,
-                min(remaining, _COPY_CHUNK_BYTES),
-                f"{chunk_type.decode('ascii')} chunk data",
-            )
-            checksum = zlib.crc32(data, checksum)
-            if chunk_type == b"IHDR":
-                ihdr_data.extend(data)
-            remaining -= len(data)
-        declared_checksum = int.from_bytes(
-            _read_exact(descriptor, 4, f"{chunk_type.decode('ascii')} CRC"),
-            "big",
-        )
-        if declared_checksum != checksum & 0xFFFF_FFFF:
-            raise ValueError(
-                f"PNG {chunk_type.decode('ascii')} chunk CRC does not match"
-            )
-
-        if chunk_type == b"IHDR":
-            seen_ihdr = True
-            width = int.from_bytes(ihdr_data[:4], "big")
-            height = int.from_bytes(ihdr_data[4:8], "big")
-            if not (
-                1 <= width <= _MAX_PNG_DIMENSION
-                and 1 <= height <= _MAX_PNG_DIMENSION
-            ):
-                raise ValueError("PNG dimensions are invalid")
-        elif chunk_type == b"IDAT":
-            seen_idat = True
-        elif chunk_type == b"IEND":
-            if not seen_idat:
-                raise ValueError("PNG must contain at least one IDAT before IEND")
-            if os.read(descriptor, 1):
-                raise ValueError("PNG has trailing bytes after IEND")
-            break
-
-    os.lseek(descriptor, 0, os.SEEK_SET)
+    validate_png_file_descriptor(descriptor)
 
 
 def _open_frame(frame: FrameInput, index: int) -> _OpenFrame:
@@ -666,6 +579,20 @@ def _open_promoted_directory(
     return descriptor, opened
 
 
+def _validate_metadata_source_locator(metadata: Mapping[str, object]) -> None:
+    if not isinstance(metadata, Mapping):
+        return
+    source = metadata.get("source")
+    if not isinstance(source, Mapping) or "locator" not in source:
+        return
+    try:
+        validate_source_locator(source.get("locator"))
+    except ValueError:
+        raise ValueError(
+            "INVALID_INPUT: metadata source locator must use opaque identifier syntax"
+        ) from None
+
+
 def _import_frames_fd(
     inputs: Sequence[FrameInput],
     parent_fd: int,
@@ -674,6 +601,7 @@ def _import_frames_fd(
     display_path: Path,
 ) -> Path:
     """Seal and promote a pack relative to a caller-retained parent descriptor."""
+    _validate_metadata_source_locator(metadata)
     if (
         not isinstance(output_name, str)
         or not output_name
@@ -864,6 +792,7 @@ def import_frames(
     metadata: Mapping[str, object],
 ) -> Path:
     """Import ordered PNGs into a verified pack and promote it without clobbering."""
+    _validate_metadata_source_locator(metadata)
     output = Path(output_dir)
     if not output.name:
         raise ValueError("INVALID_OUTPUT: output_dir must name a pack directory")
