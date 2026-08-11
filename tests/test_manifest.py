@@ -45,7 +45,7 @@ LOCATOR_CASES = [
     ("token:abc12345", False),
     ("source:secret-value", False),
     ("sk-proj-abc12345", False),
-    ("source:ghp_abcdefghijklmnopqrstuvwxyz", False),
+    ("source:ghp-placeholder", False),
     ("source:xoxb-privatevalue", False),
     ("github-pat:privatevalue", False),
     ("file:opaque-source", False),
