@@ -678,4 +678,3 @@ codex mcp remove video-evidence
 - [walkthrough 설명](../examples/README.ko.md)
 - [Codex Skill](../skills/video-evidence/SKILL.md)
 - [Evidence Pack v1 Schema](schemas/manifest-v1.schema.json)
-
