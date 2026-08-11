@@ -15,7 +15,7 @@ dependencies = []
 Repository = "https://github.com/robin-main-hub/video-evidence-kit"
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "build>=1"]
+dev = ["pytest>=8", "build>=1", "setuptools>=68"]
 mcp = ["mcp>=2,<3"]
 
 [project.scripts]

@@ -145,11 +145,15 @@ def _open_output_parent(parent: Path) -> tuple[int, Path]:
     try:
         named = os.lstat(parent)
     except (OSError, ValueError) as exc:
-        raise ValueError("output parent must already exist as a directory") from exc
+        raise ValueError(
+            "INVALID_INPUT: output parent must already exist as a directory"
+        ) from exc
     if stat.S_ISLNK(named.st_mode):
-        raise ValueError("output parent must not be a symlink")
+        raise ValueError("INVALID_INPUT: output parent must not be a symlink")
     if not stat.S_ISDIR(named.st_mode):
-        raise ValueError("output parent must already exist as a directory")
+        raise ValueError(
+            "INVALID_INPUT: output parent must already exist as a directory"
+        )
 
     nofollow = getattr(os, "O_NOFOLLOW", 0)
     if not nofollow:
@@ -699,7 +703,7 @@ def generate_handoff(
         raise ValueError("PACK_CHANGED: manifest hash mismatched final verification")
 
     if output.name in {"", ".", ".."}:
-        raise ValueError("output_path must name a file")
+        raise ValueError("INVALID_INPUT: output_path must name a file")
     parent_descriptor, resolved_parent = _open_output_parent(output.parent)
     try:
         try:
@@ -708,7 +712,9 @@ def generate_handoff(
             raise ValueError("PACK_CHANGED: verified pack root became unavailable") from exc
         resolved_output = resolved_parent / output.name
         if resolved_output == resolved_pack or resolved_pack in resolved_output.parents:
-            raise ValueError("output_path must be outside the pack root")
+            raise ValueError(
+                "INVALID_INPUT: output_path must be outside the pack root"
+            )
         if _entry_stat(parent_descriptor, output.name) is not None:
             raise ValueError(f"OUTPUT_EXISTS: output already exists: {output.name}")
 

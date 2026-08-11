@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import importlib
 import json
 import os
@@ -27,6 +28,10 @@ EXPECTED_TOOLS = [
     "video_evidence_generate_handoff",
     "video_evidence_pack_url",
 ]
+_FIXTURE_PNG = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAQAAAADCAIAAAA7ljmR"
+    "AAAAEElEQVR4nGMQ0bCBIwacHABr9wWhnd+yFgAAAABJRU5ErkJggg=="
+)
 
 
 def _module() -> ModuleType:
@@ -101,6 +106,69 @@ def test_registers_exactly_six_tools_through_official_v2_sdk() -> None:
     tools = asyncio.run(module.server.list_tools())
 
     assert [tool.name for tool in tools] == EXPECTED_TOOLS
+
+
+def test_real_missing_local_source_is_invalid_input_at_sdk_boundary(
+    tmp_path: Path,
+) -> None:
+    module = _module()
+
+    result = _sdk_call(
+        module,
+        "video_evidence_pack_local",
+        {
+            "video_path": os.fspath(tmp_path / "missing.mp4"),
+            "output_dir": os.fspath(tmp_path / "pack"),
+            "timestamps": [1_000],
+        },
+    )
+
+    error = _assert_sdk_error(
+        result,
+        "video_evidence_pack_local",
+        "INVALID_INPUT",
+    )
+    assert error["message"] == "invalid input"
+
+
+def test_real_invalid_handoff_destinations_are_invalid_input_at_sdk_boundary(
+    tmp_path: Path,
+) -> None:
+    module = _module()
+    frame = tmp_path / "frame.png"
+    frame.write_bytes(_FIXTURE_PNG)
+    pack = tmp_path / "pack"
+    imported = _sdk_call(
+        module,
+        "video_evidence_import_frames",
+        {
+            "frames": [{"path": os.fspath(frame), "timestamp_ms": 1_000}],
+            "output_dir": os.fspath(pack),
+            "pack_id": "mcp-invalid-handoff-probe",
+            "source_locator": "fixture:mcp-invalid-handoff-probe",
+            "created_at": "2026-08-11T00:00:00Z",
+        },
+    )
+    _assert_sdk_success(imported, "video_evidence_import_frames")
+
+    for output_path in (
+        pack / "handoff.md",
+        tmp_path / "missing-parent" / "handoff.md",
+    ):
+        result = _sdk_call(
+            module,
+            "video_evidence_generate_handoff",
+            {
+                "pack_root": os.fspath(pack),
+                "output_path": os.fspath(output_path),
+            },
+        )
+        error = _assert_sdk_error(
+            result,
+            "video_evidence_generate_handoff",
+            "INVALID_INPUT",
+        )
+        assert error["message"] == "invalid input"
 
 
 def test_doctor_returns_structured_core_result_and_sdk_structured_content(

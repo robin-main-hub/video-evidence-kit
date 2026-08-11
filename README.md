@@ -43,7 +43,7 @@ video-evidence doctor
 For development:
 
 ```bash
-python -m pip install -e '.[dev]'
+python -m pip install -e '.[dev,mcp]'
 pytest -q
 python -m build
 ```
@@ -162,7 +162,7 @@ Invoke `$video-evidence` in a new Codex task.
 
 ## MCP v2 adapter
 
-Install the `mcp` extra and use the checked-in [exact stdio configuration example](docs/mcp-config.example.json). The [detailed Korean operations runbook](docs/MCP-OPERATIONS.ko.md) covers Codex registration, every tool contract, security, troubleshooting, upgrades, rollback, and removal. The [walkthrough](examples/mcp_stdio_walkthrough.py) starts a real stdio child server and seals two synthetic PNGs with network access disabled. The server exposes six tools:
+Install the `mcp` extra and use the checked-in [exact stdio configuration example](docs/mcp-config.example.json). The [detailed Korean operations runbook](docs/MCP-OPERATIONS.ko.md) covers Codex registration, every tool contract, security, troubleshooting, upgrades, rollback, and removal. The [walkthrough](examples/mcp_stdio_walkthrough.py) starts a real stdio child server and seals two synthetic PNGs with network access disabled; the [operator client](examples/mcp_operator_client.py) accepts real frame, local-video, or explicitly authorized URL inputs. The server exposes six tools:
 
 - `video_evidence_doctor`
 - `video_evidence_pack_local`
@@ -219,7 +219,7 @@ pytest -q
 python -m build
 ```
 
-The test suite uses synthetic PNGs and fake subprocess runners. No real video, downloaded frame, caption, cookie, token, or private research artifact is required or committed.
+The suite uses synthetic PNGs and fake external-media subprocess runners. MCP acceptance tests launch a real local stdio child server, but they perform no external network acquisition; no real video, downloaded frame, caption, cookie, token, or private research artifact is required or committed.
 
 ## Scope
 

@@ -58,6 +58,25 @@ def _envelope(result: object, tool: str) -> dict[str, object]:
     return payload
 
 
+def _error_envelope(
+    result: object,
+    tool: str,
+    expected_code: str,
+) -> dict[str, object]:
+    payload = getattr(result, "structured_content", None)
+    if not isinstance(payload, dict):
+        raise RuntimeError(f"{tool} returned no structured content")
+    error = payload.get("error")
+    if (
+        getattr(result, "is_error", False) is not True
+        or payload.get("ok") is not False
+        or not isinstance(error, dict)
+        or error.get("code") != expected_code
+    ):
+        raise RuntimeError(f"{tool} did not fail with {expected_code}")
+    return payload
+
+
 async def _run(output_root: Path, server_command: str) -> dict[str, object]:
     output_root.mkdir(parents=True, exist_ok=False, mode=0o700)
     frame_root = output_root / "input-frames"
@@ -69,12 +88,10 @@ async def _run(output_root: Path, server_command: str) -> dict[str, object]:
 
     pack_root = output_root / "pack"
     handoff_path = output_root / "handoff.md"
-    server_environment = os.environ.copy()
-    server_environment["VIDEO_EVIDENCE_ALLOW_NETWORK"] = "0"
     parameters = StdioServerParameters(
         command=server_command,
         args=[],
-        env=server_environment,
+        env={"VIDEO_EVIDENCE_ALLOW_NETWORK": "0"},
     )
 
     async with stdio_client(parameters) as (read_stream, write_stream):
@@ -88,6 +105,19 @@ async def _run(output_root: Path, server_command: str) -> dict[str, object]:
             doctor = _envelope(
                 await session.call_tool("video_evidence_doctor", {}),
                 "video_evidence_doctor",
+            )
+            network_probe = _error_envelope(
+                await session.call_tool(
+                    "video_evidence_pack_url",
+                    {
+                        "url": "https://www.youtube.com/watch?v=blocked-fixture",
+                        "output_dir": os.fspath(output_root / "blocked-url-pack"),
+                        "timestamps": [1_000],
+                        "keep_source": False,
+                    },
+                ),
+                "video_evidence_pack_url",
+                "NETWORK_DISABLED",
             )
             imported = _envelope(
                 await session.call_tool(
@@ -141,6 +171,7 @@ async def _run(output_root: Path, server_command: str) -> dict[str, object]:
         "network_allowed": False,
         "tools": tool_names,
         "doctor": doctor,
+        "network_probe": network_probe,
         "import_frames": imported,
         "verify": verified,
         "handoff": handoff,

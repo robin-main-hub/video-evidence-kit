@@ -1,0 +1,6 @@
+include README.ko.md
+include docs/MCP-OPERATIONS.ko.md
+include docs/mcp-config.example.json
+recursive-include docs/schemas *.json
+recursive-include examples *.md *.py
+recursive-include skills/video-evidence *.md *.yaml

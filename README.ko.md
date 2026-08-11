@@ -55,7 +55,7 @@ video-evidence doctor
 ### 개발 및 테스트
 
 ```bash
-python -m pip install -e '.[dev]'
+python -m pip install -e '.[dev,mcp]'
 pytest -q
 python -m build
 ```
@@ -239,7 +239,7 @@ cp -R skills/video-evidence ~/.codex/skills/video-evidence
 
 ## 선택형 MCP v2 어댑터
 
-`mcp` extra를 설치하고, 저장소에 포함된 [정확한 stdio 설정 예시](docs/mcp-config.example.json)를 사용하십시오. Codex CLI 등록 명령, 각 도구의 완전한 JSON 인자·응답, 실전 운영 레시피, 업그레이드·롤백·해제 절차는 [MCP 운영 매뉴얼](docs/MCP-OPERATIONS.ko.md)에 있습니다. 실제 MCP client가 stdio 서버를 실행하는 코드는 [walkthrough](examples/mcp_stdio_walkthrough.py)로 재현할 수 있습니다.
+`mcp` extra를 설치하고, 저장소에 포함된 [정확한 stdio 설정 예시](docs/mcp-config.example.json)를 사용하십시오. Codex CLI 등록 명령, 각 도구의 완전한 JSON 인자·응답, 실전 운영 레시피, 업그레이드·롤백·해제 절차는 [MCP 운영 매뉴얼](docs/MCP-OPERATIONS.ko.md)에 있습니다. 합성 재현은 [walkthrough](examples/mcp_stdio_walkthrough.py), 실제 PNG·로컬 영상·허가된 URL 입력은 [operator client](examples/mcp_operator_client.py)로 실행할 수 있습니다.
 
 노출 도구는 정확히 여섯 개입니다.
 
@@ -338,7 +338,7 @@ pytest -q
 python -m build
 ```
 
-테스트는 합성 PNG와 fake subprocess runner만 사용합니다. 실제 영상·다운로드 프레임·자막·쿠키·토큰·비공개 조사자료 없이 실행할 수 있습니다.
+테스트는 합성 PNG와 fake 외부 미디어 subprocess runner를 사용합니다. MCP acceptance test는 실제 로컬 stdio 자식 서버를 실행하지만 외부 네트워크 획득은 하지 않으며, 실제 영상·다운로드 프레임·자막·쿠키·토큰·비공개 조사자료 없이 실행할 수 있습니다.
 
 ## 현재 범위
 

@@ -17,7 +17,7 @@ from . import __version__
 from .acquire import doctor as core_doctor
 from .acquire import pack_local as core_pack_local
 from .acquire import pack_url as core_pack_url
-from .errors import CliInputError, classify_exception
+from .errors import CliInputError, classify_exception, exception_marker
 from .handoff import generate_handoff as core_generate_handoff
 from .manifest import (
     MAX_FRAMES,
@@ -52,6 +52,7 @@ _RFC3339 = re.compile(
 )
 _MISSING_SDK_LINE = "DEPENDENCY_MISSING: install video-evidence-kit[mcp]\n"
 _CallableT = TypeVar("_CallableT", bound=Callable[..., object])
+_ResultT = TypeVar("_ResultT")
 
 _PATH_SCHEMA = {"type": "string", "minLength": 1, "maxLength": _MAX_PATH_CHARS}
 _TEXT_SCHEMA = {"type": "string", "minLength": 1, "maxLength": _MAX_TEXT_CHARS}
@@ -204,6 +205,20 @@ def _failure(
             "message": classified.message,
         },
     }
+
+
+def _call_core(
+    operation: Callable[..., _ResultT],
+    *args: object,
+    **kwargs: object,
+) -> _ResultT:
+    """Translate only trusted core INVALID_INPUT markers for the MCP adapter."""
+    try:
+        return operation(*args, **kwargs)
+    except ValueError as error:
+        if exception_marker(error) == "INVALID_INPUT":
+            raise CliInputError("invalid input") from None
+        raise
 
 
 def _native_call_result(
@@ -687,7 +702,7 @@ def video_evidence_doctor() -> dict[str, object]:
     """Report local video acquisition dependencies."""
     tool = "video_evidence_doctor"
     try:
-        return _success(tool, core_doctor())
+        return _success(tool, _call_core(core_doctor))
     except Exception as error:
         return _failure(tool, error)
 
@@ -705,7 +720,7 @@ def video_evidence_pack_local(
         video = _normalize_path(video_path, "video_path")
         output = _normalize_path(output_dir, "output_dir")
         requested = _validate_timestamps(timestamps)
-        result = core_pack_local(video, output, requested)
+        result = _call_core(core_pack_local, video, output, requested)
         return _success(tool, _core_path_result(result))
     except Exception as error:
         return _failure(tool, error, sensitive_values=sensitive)
@@ -757,7 +772,7 @@ def video_evidence_import_frames(
                 requested_interval, timestamps
             ),
         }
-        result = core_import_frames(parsed_frames, output, metadata)
+        result = _call_core(core_import_frames, parsed_frames, output, metadata)
         return _success(tool, _core_path_result(result))
     except Exception as error:
         return _failure(tool, error, sensitive_values=sensitive)
@@ -770,7 +785,7 @@ def video_evidence_verify(pack_root: str) -> dict[str, object]:
     sensitive = (pack_root,)
     try:
         pack = _normalize_path(pack_root, "pack_root")
-        report = core_verify_pack(pack)
+        report = _call_core(core_verify_pack, pack)
         if report.ok is not True or report.manifest_sha256 is None:
             raise ValueError("VERIFICATION_FAILED: evidence pack verification failed")
         return _success(
@@ -796,7 +811,12 @@ def video_evidence_generate_handoff(
     try:
         pack = _normalize_path(pack_root, "pack_root")
         output = _normalize_path(output_path, "output_path")
-        result = core_generate_handoff(pack, output, _parse_agent_name(agent_name))
+        result = _call_core(
+            core_generate_handoff,
+            pack,
+            output,
+            _parse_agent_name(agent_name),
+        )
         return _success(tool, _core_path_result(result))
     except Exception as error:
         return _failure(tool, error, sensitive_values=sensitive)
@@ -823,7 +843,8 @@ def video_evidence_pack_url(
         requested = _validate_timestamps(timestamps)
         if not isinstance(keep_source, bool):
             _invalid("keep_source must be a bool")
-        result = core_pack_url(
+        result = _call_core(
+            core_pack_url,
             url,
             output,
             requested,

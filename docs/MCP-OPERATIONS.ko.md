@@ -1,6 +1,6 @@
 # Video Evidence MCP 운영 매뉴얼
 
-이 문서는 Video Evidence Kit의 **MCP v2 stdio 서버를 설치·등록·호출·감사·업그레이드하는 정본 운영서**입니다. CLI 전체 설명은 [한국어 README](../README.ko.md), manifest 형식은 [Evidence Pack v1 JSON Schema](schemas/manifest-v1.schema.json), 실제 stdio 호출 코드는 [실행 가능한 walkthrough](../examples/mcp_stdio_walkthrough.py)를 참조하십시오.
+이 문서는 Video Evidence Kit의 **MCP v2 stdio 서버를 설치·등록·호출·감사·업그레이드하는 정본 운영서**입니다. CLI 전체 설명은 [한국어 README](../README.ko.md), manifest 형식은 [Evidence Pack v1 JSON Schema](schemas/manifest-v1.schema.json), 합성 검증은 [실행 가능한 walkthrough](../examples/mcp_stdio_walkthrough.py), 실제 운영자 입력은 [operator client](../examples/mcp_operator_client.py)를 참조하십시오.
 
 ## 먼저 답: 이것은 무엇을 하는 MCP인가
 
@@ -111,8 +111,17 @@ ln -s "$HOME/.local/share/video-evidence-kit/venv/bin/video-evidence-mcp" \
 GUI 앱은 interactive shell의 `PATH`를 그대로 상속하지 않을 수 있습니다. 등록에는 절대경로가 안전합니다.
 
 ```bash
-MCP_BIN="$(python3 -c 'import os, shutil; print(os.path.abspath(shutil.which("video-evidence-mcp") or ""))')"
-test -n "$MCP_BIN"
+MCP_BIN="$(python3 - <<'PY'
+import os
+import shutil
+
+executable = shutil.which("video-evidence-mcp")
+if executable is None:
+    raise SystemExit("video-evidence-mcp is not on PATH")
+print(os.path.abspath(executable))
+PY
+)"
+test -f "$MCP_BIN"
 test -x "$MCP_BIN"
 printf '%s\n' "$MCP_BIN"
 ```
@@ -472,12 +481,13 @@ MCP 서버 프로세스 환경이 **정확히** `VIDEO_EVIDENCE_ALLOW_NETWORK=1`
 
 ## 복사해 실행하는 실제 stdio 예제
 
-[walkthrough 코드](../examples/mcp_stdio_walkthrough.py)는 mock이 아니라 실제 `video-evidence-mcp` 자식 프로세스를 stdio로 실행합니다. 합성 RGB PNG 두 장을 만들고 다음 네 도구를 차례로 호출합니다.
+[walkthrough 코드](../examples/mcp_stdio_walkthrough.py)는 mock이 아니라 실제 `video-evidence-mcp` 자식 프로세스를 stdio로 실행합니다. 합성 RGB PNG 두 장을 만들고 다음 다섯 도구를 차례로 호출합니다.
 
 1. `video_evidence_doctor`
-2. `video_evidence_import_frames`
-3. `video_evidence_verify`
-4. `video_evidence_generate_handoff`
+2. `video_evidence_pack_url` — 실제 네트워크 전에 `NETWORK_DISABLED`인지 확인
+3. `video_evidence_import_frames`
+4. `video_evidence_verify`
+5. `video_evidence_generate_handoff`
 
 실행:
 
@@ -496,6 +506,14 @@ python3 -m venv .venv
 {
   "status": "WALKTHROUGH_COMPLETE",
   "network_allowed": false,
+  "network_probe": {
+    "ok": false,
+    "tool": "video_evidence_pack_url",
+    "error": {
+      "code": "NETWORK_DISABLED",
+      "message": "network access is disabled"
+    }
+  },
   "tools": [
     "video_evidence_doctor",
     "video_evidence_pack_local",
@@ -516,6 +534,8 @@ python3 -m venv .venv
 ```
 
 상세 실행법과 산출물 트리는 [examples/README.ko.md](../examples/README.ko.md)에 있습니다.
+
+실제 PNG·로컬 영상·허가된 URL을 MCP로 처리할 때는 [operator client](../examples/mcp_operator_client.py)를 사용합니다. 세 모드 모두 acquisition 뒤 verify를 수행하고 선택적으로 handoff까지 생성하며, URL 모드는 `--allow-network`가 없으면 서버를 시작하기 전에 실패합니다. 완전한 복사 실행 명령과 분석 에이전트의 실제 JSON 응답 예시는 [실사용 예제 문서](../examples/README.ko.md)에 있습니다.
 
 ## 실전 운영 레시피
 
@@ -675,6 +695,7 @@ codex mcp remove video-evidence
 - [영문 README](../README.md)
 - [범용 MCP 설정 예시](mcp-config.example.json)
 - [실행 가능한 MCP walkthrough](../examples/mcp_stdio_walkthrough.py)
+- [실제 입력용 MCP operator client](../examples/mcp_operator_client.py)
 - [walkthrough 설명](../examples/README.ko.md)
 - [Codex Skill](../skills/video-evidence/SKILL.md)
 - [Evidence Pack v1 Schema](schemas/manifest-v1.schema.json)
