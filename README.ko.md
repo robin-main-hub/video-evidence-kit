@@ -33,7 +33,7 @@ MCP와 Skill은 어댑터일 뿐입니다. 데이터 정본과 보안 규칙은 
 
 ## 설치
 
-Python 3.11 이상이 필요합니다.
+Python 3.11 이상이 필요합니다. Evidence Pack 생성·검증은 실패-폐쇄 파일시스템 경계를 위해 POSIX directory descriptor, `pread`, atomic no-clobber rename을 사용하므로 현재 macOS와 Linux를 대상으로 합니다. 0.1 버전에서 Windows는 증거 작업 지원 플랫폼이 아닙니다.
 
 ### 기본 CLI
 

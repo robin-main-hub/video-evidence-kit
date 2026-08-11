@@ -23,7 +23,7 @@ Acquisition, sealing, verification, and interpretation remain separate. MCP and 
 
 ## Install
 
-Python 3.11 or newer is required.
+Python 3.11 or newer is required. Evidence-pack creation and verification currently target macOS and Linux because the fail-closed filesystem boundary depends on POSIX directory descriptors, `pread`, and atomic no-clobber rename primitives. Windows is not a supported evidence-operation platform in version 0.1.
 
 ```bash
 python3 -m venv .venv
